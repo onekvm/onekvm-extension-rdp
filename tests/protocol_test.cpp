@@ -1,0 +1,37 @@
+#include "config.hpp"
+#include "input.hpp"
+#include <freerdp/input.h>
+#include <cassert>
+#include <fstream>
+#include <filesystem>
+#include <unistd.h>
+using namespace onekvm::rdp;
+int main() {
+  Keyboard k;
+  assert(k.Update(0,0x1e));assert(!k.Update(0,0x1e));assert(k.Keys()==std::vector<std::uint8_t>{4});
+  assert(k.Update(0,0x2a));assert(k.Modifiers()==2);
+  assert(k.Update(KBD_FLAGS_EXTENDED,0x1d));assert(k.Modifiers()==18);
+  assert(k.Update(KBD_FLAGS_RELEASE,0x1e));assert(k.Keys().empty());
+  assert(k.Update(KBD_FLAGS_EXTENDED,0x48));assert(k.Keys()==std::vector<std::uint8_t>{82});
+  assert(k.Update(KBD_FLAGS_EXTENDED|KBD_FLAGS_RELEASE,0x48));
+  k.Clear();assert(k.Modifiers()==0);assert(k.Keys().empty());
+  assert(!k.Update(0,255));
+  assert(AbsoluteCoordinate(1919,1920)==32767);assert(AbsoluteCoordinate(65535,1920)==32767);
+  assert(AbsoluteCoordinate(10,1)==0);assert(AbsoluteCoordinate(0,1920)==0);
+  Config c;std::string error;assert(ValidateConfig(c,error));
+  c.video.min_qp=40;c.video.max_qp=30;assert(!ValidateConfig(c,error));
+  c=Config{};c.video.bitrate_kbps=3000;c.video.initial_qp=20;assert(!ValidateConfig(c,error));
+  auto path=std::filesystem::temp_directory_path()/("onekvm-rdp-test-"+std::to_string(getpid())+".json");
+  auto parse=[&](const std::string &json) {
+    {std::ofstream out(path);out << json;}
+    c=Config{};return LoadConfig(path,c,error);
+  };
+  assert(parse("{\"port\":3390,\"codec\":\"h264\",\"audio_enabled\":false}"));
+  assert(c.port==3390 && !c.audio_enabled);
+  assert(!parse("{\"codec\":\"h265\"}"));
+  assert(!parse("{\"port\":999999999999}"));
+  assert(!parse("{\"port\":true}"));assert(!parse("{} []"));
+  assert(!parse("{\"unknown\":1}"));assert(!parse("{\"quality_factor\":0}"));
+  assert(!parse("{\"password\":\"x\\u0000y\"}"));
+  std::filesystem::remove(path);
+}

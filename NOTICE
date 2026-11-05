@@ -1,0 +1,3 @@
+Media IPC is adapted from OneKVM RTSP; HID and socket activation from OneKVM VNC.
+These OneKVM components are licensed GPL-3.0-only.
+FreeRDP is a separate Apache-2.0 licensed runtime dependency.

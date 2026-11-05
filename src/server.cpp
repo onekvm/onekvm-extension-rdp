@@ -1,0 +1,423 @@
+#include "server.hpp"
+#include "admin_hid.hpp"
+#include "input.hpp"
+#include <freerdp/peer.h>
+#include <freerdp/listener.h>
+#include <freerdp/settings.h>
+#include <freerdp/input.h>
+#include <freerdp/update.h>
+#include <freerdp/codec/color.h>
+#include <freerdp/crypto/certificate.h>
+#include <freerdp/crypto/privatekey.h>
+#include <freerdp/server/rdpgfx.h>
+#include <freerdp/server/rdpsnd.h>
+#include <freerdp/channels/wtsvc.h>
+#include <winpr/synch.h>
+#include <winpr/wtsapi.h>
+#include <opus/opus.h>
+#include <openssl/crypto.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <netdb.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace onekvm::rdp {
+namespace {
+constexpr std::size_t kMaxVideoBytes = 8U << 20;
+struct Frame {
+  std::vector<BYTE> bytes;
+  std::uint16_t width = 0, height = 0;
+  bool keyframe = false;
+};
+struct Session;
+struct Context { rdpContext base; Session *session; };
+Session &Get(rdpContext *c) { return *reinterpret_cast<Context *>(c)->session; }
+
+struct Session {
+  const Config &config;
+  const Identity &identity;
+  const std::string &data_dir;
+  freerdp_peer *peer;
+  HANDLE vcm = nullptr, wake = nullptr;
+  RdpgfxServerContext *gfx = nullptr;
+  RdpsndServerContext *sound = nullptr;
+  std::unique_ptr<AdminHID> hid;
+  std::unique_ptr<MediaSubscription> media;
+  std::unique_ptr<SessionReporter> reporter;
+  Keyboard keyboard;
+  std::uint16_t buttons = 0, width = 0, height = 0;
+  UINT32 frame_id = 0, acknowledged = 0;
+  bool authenticated = false, active = false, opened = false, caps = false, surface = false;
+  bool audio_ready = false, waiting_keyframe = true;
+  std::atomic<bool> failed{false};
+  std::mutex mutex;
+  std::deque<Frame> frames;
+  std::deque<std::vector<BYTE>> audio;
+  std::size_t queued_bytes = 0;
+  OpusDecoder *decoder = nullptr;
+  AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
+  AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
+  std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
+
+  Session(const Config &c, const Identity &i, const std::string &d, freerdp_peer *p)
+    : config(c), identity(i), data_dir(d), peer(p) {}
+  ~Session() {
+    if (media) media->Stop();
+    if (hid && authenticated) {
+      std::string ignored;
+      (void)hid->SendKeyboard(0,{},ignored);
+      (void)hid->SendAbsoluteMouse(0,0,0,ignored);
+    }
+    reporter.reset();
+    if (sound) { sound->Stop(sound); rdpsnd_server_context_free(sound); }
+    if (gfx) rdpgfx_server_context_free(gfx);
+    if (vcm) WTSCloseServer(vcm);
+    if (decoder) opus_decoder_destroy(decoder);
+    if (wake) CloseHandle(wake);
+  }
+
+  void Video(std::vector<NalPacket> packets) {
+    if (packets.empty()) return;
+    Frame frame;
+    frame.width = packets.front().width; frame.height = packets.front().height;
+    frame.keyframe = packets.front().keyframe;
+    for (const auto &n : packets) {
+      if (n.size > kMaxVideoBytes-4 || frame.bytes.size() > kMaxVideoBytes-n.size-4) {
+        failed = true; SetEvent(wake); return;
+      }
+      frame.bytes.insert(frame.bytes.end(),{0,0,0,1});
+      frame.bytes.insert(frame.bytes.end(),n.data,n.data+n.size);
+    }
+    bool request = false;
+    {
+      std::lock_guard lock(mutex);
+      if (frames.size() >= 4 || queued_bytes+frame.bytes.size() > kMaxVideoBytes) {
+        frames.clear(); queued_bytes = 0; waiting_keyframe = true; request = true;
+      }
+      if (!waiting_keyframe || frame.keyframe) {
+        waiting_keyframe = false; queued_bytes += frame.bytes.size();
+        frames.push_back(std::move(frame)); SetEvent(wake);
+      }
+    }
+    if (request && media) media->RequestKeyFrame();
+  }
+  void Audio(NalPacket packet) {
+    std::lock_guard lock(mutex);
+    if (audio.size() >= 10) audio.pop_front();
+    audio.emplace_back(packet.data,packet.data+packet.size); SetEvent(wake);
+  }
+  bool SetupSurface(std::uint16_t w, std::uint16_t h) {
+    if (!w || !h) return false;
+    if (surface) {
+      RDPGFX_DELETE_SURFACE_PDU del{1};
+      if (gfx->DeleteSurface(gfx,&del)) return false;
+      surface = false;
+    }
+    MONITOR_DEF monitor{};
+    monitor.right = w-1; monitor.bottom = h-1; monitor.flags = 1;
+    RDPGFX_RESET_GRAPHICS_PDU reset{};
+    reset.width=w;reset.height=h;reset.monitorCount=1;reset.monitorDefArray=&monitor;
+    RDPGFX_CREATE_SURFACE_PDU create{1,w,h,GFX_PIXEL_FORMAT_XRGB_8888};
+    RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU map{1,0,0,0};
+    if (gfx->ResetGraphics(gfx,&reset) || gfx->CreateSurface(gfx,&create) ||
+        gfx->MapSurfaceToOutput(gfx,&map)) return false;
+    surface = true; width = w; height = h;
+    return true;
+  }
+  bool SendMedia() {
+    std::deque<Frame> video;
+    std::deque<std::vector<BYTE>> samples;
+    {
+      std::lock_guard lock(mutex);
+      video.swap(frames); samples.swap(audio); queued_bytes=0; ResetEvent(wake);
+    }
+    for (auto &f : video) {
+      if ((!surface || f.width != width || f.height != height) &&
+          !SetupSurface(f.width,f.height)) return false;
+      RECTANGLE_16 rect{0,0,width,height};
+      RDPGFX_H264_QUANT_QUALITY quality{}; quality.qp=22;quality.qualityVal=100;
+      RDPGFX_AVC420_BITMAP_STREAM bitstream{};
+      bitstream.meta={1,&rect,&quality};
+      bitstream.length=static_cast<UINT32>(f.bytes.size()); bitstream.data=f.bytes.data();
+      RDPGFX_SURFACE_COMMAND cmd{};
+      cmd.surfaceId=1;cmd.codecId=RDPGFX_CODECID_AVC420;cmd.format=PIXEL_FORMAT_BGRX32;
+      cmd.right=width;cmd.bottom=height;cmd.width=width;cmd.height=height;cmd.extra=&bitstream;
+      RDPGFX_START_FRAME_PDU start{static_cast<UINT32>(GetTickCount64()),++frame_id};
+      RDPGFX_END_FRAME_PDU end{frame_id};
+      if (gfx->SurfaceFrameCommand(gfx,&cmd,&start,&end)) return false;
+    }
+    if (sound && audio_ready && decoder) {
+      std::array<opus_int16,5760*2> pcm_samples{};
+      for (auto &packet : samples) {
+        const int n=opus_decode(decoder,packet.data(),static_cast<opus_int32>(packet.size()),
+                                pcm_samples.data(),5760,0);
+        if (n < 0 || sound->SendSamples(sound,pcm_samples.data(),n,
+                                       static_cast<UINT16>(GetTickCount64()))) return false;
+      }
+    }
+    return true;
+  }
+};
+
+bool ConstantEqual(const std::string &expected, const char *actual) {
+  return actual && expected.size()==std::strlen(actual) &&
+         CRYPTO_memcmp(expected.data(),actual,expected.size())==0;
+}
+BOOL NewContext(freerdp_peer *peer,rdpContext *ctx) {
+  auto &s=*static_cast<Session *>(peer->ContextExtra);
+  reinterpret_cast<Context *>(ctx)->session=&s;
+  s.wake=CreateEvent(nullptr,TRUE,FALSE,nullptr);
+  s.vcm=WTSOpenServerA(reinterpret_cast<LPSTR>(ctx));
+  return s.wake && s.vcm && s.vcm!=INVALID_HANDLE_VALUE;
+}
+BOOL Logon(freerdp_peer *peer,const SEC_WINNT_AUTH_IDENTITY *,BOOL) {
+  // TLS protects the Client Info credentials; NLA is deliberately not advertised.
+  auto &s=Get(peer->context);
+  auto *settings=peer->context->settings;
+  s.authenticated=ConstantEqual(s.config.username,freerdp_settings_get_string(settings,FreeRDP_Username)) &&
+    ConstantEqual(s.config.password,freerdp_settings_get_string(settings,FreeRDP_Password));
+  if (!s.authenticated) std::cerr << "RDP authentication rejected\n";
+  return s.authenticated;
+}
+UINT Caps(RdpgfxServerContext *gfx,const RDPGFX_CAPS_ADVERTISE_PDU *pdu) {
+  auto &s=*static_cast<Session *>(gfx->custom);
+  const RDPGFX_CAPSET *selected=nullptr;
+  for (UINT32 i=0;i<pdu->capsSetCount;++i) {
+    auto &c=pdu->capsSets[i];
+    bool avc=(c.version==RDPGFX_CAPVERSION_81 && (c.flags&RDPGFX_CAPS_FLAG_AVC420_ENABLED)) ||
+      (c.version>=RDPGFX_CAPVERSION_10 && c.version<=RDPGFX_CAPVERSION_107 &&
+       !(c.flags&RDPGFX_CAPS_FLAG_AVC_DISABLED));
+    if (avc && (!selected || c.version>selected->version)) selected=&c;
+  }
+  if (!selected) {
+    std::cerr << "RDP client does not support H.264 AVC420\n";
+    s.failed=true; return ERROR_NOT_SUPPORTED;
+  }
+  RDPGFX_CAPSET cap=*selected;
+  cap.flags=cap.version==RDPGFX_CAPVERSION_81 ? RDPGFX_CAPS_FLAG_AVC420_ENABLED : 0;
+  RDPGFX_CAPS_CONFIRM_PDU confirm{&cap};
+  auto rc=gfx->CapsConfirm(gfx,&confirm);
+  s.caps=rc==CHANNEL_RC_OK;
+  if (s.caps) std::cerr << "RDP H.264 AVC420 negotiated\n";
+  return rc;
+}
+UINT Ack(RdpgfxServerContext *gfx,const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack) {
+  static_cast<Session *>(gfx->custom)->acknowledged=ack->frameId;
+  return CHANNEL_RC_OK;
+}
+void SoundReady(RdpsndServerContext *sound) {
+  auto &s=*static_cast<Session *>(sound->data);
+  for (UINT16 i=0;i<sound->num_client_formats;++i) {
+    if (audio_format_compatible(&s.aac,&sound->client_formats[i])) {
+      s.audio_ready=sound->SelectFormat(sound,i)==CHANNEL_RC_OK;
+      if (s.audio_ready) std::cerr << "RDP AAC audio negotiated\n";
+      return;
+    }
+  }
+  std::cerr << "RDP client has no compatible AAC audio format; audio unavailable\n";
+}
+BOOL Key(rdpInput *input,UINT16 flags,UINT8 code) {
+  auto &s=Get(input->context);
+  if (!s.authenticated || !s.active) return FALSE;
+  if (!s.keyboard.Update(flags,code)) return TRUE;
+  std::string error;
+  return s.hid->SendKeyboard(s.keyboard.Modifiers(),s.keyboard.Keys(),error);
+}
+BOOL Sync(rdpInput *input,UINT32) {
+  auto &s=Get(input->context);
+  s.keyboard.Clear();
+  std::string error;
+  return !s.hid || s.hid->SendKeyboard(0,{},error);
+}
+BOOL Mouse(rdpInput *input,UINT16 flags,UINT16 x,UINT16 y) {
+  auto &s=Get(input->context);
+  if (!s.authenticated || !s.active || !s.width || !s.height) return TRUE;
+  for (auto [flag,button] : {std::pair{PTR_FLAGS_BUTTON1,1},std::pair{PTR_FLAGS_BUTTON2,2},
+                            std::pair{PTR_FLAGS_BUTTON3,4}}) {
+    if (flags&flag) {
+      if (flags&PTR_FLAGS_DOWN) s.buttons|=button;
+      else s.buttons&=~button;
+    }
+  }
+  std::string error;
+  if (flags&PTR_FLAGS_WHEEL) {
+    int rotation=flags&0x1ff;
+    if (rotation&0x100) rotation-=512;
+    return s.hid->SendMouse(s.buttons,static_cast<std::int8_t>(std::clamp(rotation/120,-127,127)),error);
+  }
+  return s.hid->SendAbsoluteMouse(s.buttons,AbsoluteCoordinate(x,s.width),
+                                 AbsoluteCoordinate(y,s.height),error);
+}
+BOOL Activate(freerdp_peer *peer) {
+  auto &s=Get(peer->context);
+  if (!s.authenticated || !freerdp_settings_get_bool(peer->context->settings,FreeRDP_SupportGraphicsPipeline))
+    return FALSE;
+  s.active=true;
+  return TRUE;
+}
+BOOL PostConnect(freerdp_peer *peer) {
+  auto &s=Get(peer->context);
+  if (!s.authenticated) return FALSE;
+  s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
+  s.gfx=rdpgfx_server_context_new(s.vcm);
+  if (!s.gfx) return FALSE;
+  s.gfx->rdpcontext=peer->context;s.gfx->custom=&s;s.gfx->CapsAdvertise=Caps;s.gfx->FrameAcknowledge=Ack;
+  if (!s.gfx->Initialize(s.gfx,TRUE)) return FALSE;
+  VideoInfo info;std::string error;
+  if (!QueryVideoInfo(s.config.media_socket,s.identity,Codec::kH264,info,error)) return FALSE;
+  if (s.config.audio_enabled && info.audio_available &&
+      WTSVirtualChannelManagerIsChannelJoined(s.vcm,"rdpsnd")) {
+    s.sound=rdpsnd_server_context_new(s.vcm);
+    int opus_error=0;s.decoder=opus_decoder_create(48000,2,&opus_error);
+    if (!s.sound || !s.decoder) return FALSE;
+    s.sound->data=&s;s.sound->src_format=&s.pcm;
+    s.sound->server_formats=&s.aac;s.sound->num_server_formats=1;
+    s.sound->latency=40;s.sound->Activated=SoundReady;
+    if (s.sound->Initialize(s.sound,FALSE)!=CHANNEL_RC_OK) return FALSE;
+  }
+  return TRUE;
+}
+bool Configure(Session &s) {
+  auto *settings=s.peer->context->settings;
+  auto boolean=[&](size_t key,BOOL value) { return freerdp_settings_set_bool(settings,key,value); };
+  auto *cert=freerdp_certificate_new_from_file((s.data_dir+"/server.crt").c_str());
+  auto *key=freerdp_key_new_from_file((s.data_dir+"/server.key").c_str());
+  if (!cert || !key) { freerdp_certificate_free(cert);freerdp_key_free(key);return false; }
+  // Settings take ownership of the certificate and key.
+  if (!freerdp_settings_set_pointer_len(settings,FreeRDP_RdpServerCertificate,cert,1) ||
+      !freerdp_settings_set_pointer_len(settings,FreeRDP_RdpServerRsaKey,key,1)) return false;
+  return boolean(FreeRDP_NlaSecurity,FALSE) && boolean(FreeRDP_RdpSecurity,FALSE) &&
+    boolean(FreeRDP_TlsSecurity,TRUE) && boolean(FreeRDP_SupportGraphicsPipeline,TRUE) &&
+    boolean(FreeRDP_GfxH264,TRUE) && boolean(FreeRDP_GfxAVC444,FALSE) &&
+    boolean(FreeRDP_GfxAVC444v2,FALSE) && boolean(FreeRDP_RemoteFxCodec,FALSE) &&
+    boolean(FreeRDP_NSCodec,FALSE) && boolean(FreeRDP_UnicodeInput,FALSE) &&
+    boolean(FreeRDP_CompressionEnabled,FALSE) &&
+    freerdp_settings_set_uint32(settings,FreeRDP_ColorDepth,32);
+}
+void RunPeer(Session &s,const volatile std::sig_atomic_t &stop) {
+  auto *peer=s.peer;
+  peer->ContextSize=sizeof(Context);peer->ContextExtra=&s;peer->ContextNew=NewContext;
+  if (!freerdp_peer_context_new(peer)) return;
+  if (Configure(s)) {
+    peer->Logon=Logon;peer->PostConnect=PostConnect;peer->Activate=Activate;
+    auto *input=peer->context->input;
+    input->KeyboardEvent=Key;input->MouseEvent=Mouse;input->SynchronizeEvent=Sync;
+    if (peer->Initialize(peer)) {
+      while (!stop && !s.failed) {
+        HANDLE events[64]{};
+        DWORD n=peer->GetEventHandles(peer,events,60);
+        if (!n) break;
+        events[n++]=s.wake;events[n++]=WTSVirtualChannelManagerGetEventHandle(s.vcm);
+        auto gfx_event=s.gfx ? rdpgfx_server_get_event_handle(s.gfx) : nullptr;
+        auto sound_event=s.sound ? rdpsnd_server_get_event_handle(s.sound) : nullptr;
+        if (gfx_event) events[n++]=gfx_event;
+        if (sound_event) events[n++]=sound_event;
+        if (WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
+            !peer->CheckFileDescriptor(peer) || !WTSVirtualChannelManagerCheckFileDescriptor(s.vcm)) break;
+        if (s.active && WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc")) {
+          const auto state=WTSVirtualChannelManagerGetDrdynvcState(s.vcm);
+          if (state==DRDYNVC_STATE_NONE) {
+            if (!WTSVirtualChannelManagerCheckFileDescriptor(s.vcm)) break;
+          } else if (state==DRDYNVC_STATE_READY && !s.opened) {
+            s.opened=s.gfx->Open(s.gfx);
+            if (!s.opened) break;
+          }
+        }
+        if (gfx_event && WaitForSingleObject(gfx_event,0)==WAIT_OBJECT_0 &&
+            rdpgfx_server_handle_messages(s.gfx)!=CHANNEL_RC_OK) break;
+        if (sound_event && WaitForSingleObject(sound_event,0)==WAIT_OBJECT_0 &&
+            rdpsnd_server_handle_messages(s.sound)!=CHANNEL_RC_OK) break;
+        if (s.active && s.caps && !s.media) {
+          std::string error;
+          s.reporter=std::make_unique<SessionReporter>(s.config.media_socket,s.identity,
+            peer->hostname,s.config.username,"rdp",Codec::kH264,error);
+          if (!s.reporter->Ready()) break;
+          s.media=std::make_unique<MediaSubscription>(s.config.media_socket,s.identity,
+            s.config.video,s.sound!=nullptr,
+            [&](std::vector<NalPacket> packets){s.Video(std::move(packets));},
+            [&](NalPacket packet){s.Audio(std::move(packet));},
+            [&](){SetEvent(s.wake);},
+            [&](std::string reason){std::cerr << reason << '\n';s.failed=true;SetEvent(s.wake);});
+          s.media->Start();
+        }
+        if (s.caps && !s.SendMedia()) break;
+        if (!s.caps && std::chrono::steady_clock::now()-s.created>std::chrono::seconds(15)) {
+          std::cerr << "RDP H.264 negotiation timed out\n";break;
+        }
+      }
+    }
+  }
+  if (s.media) s.media->Stop();
+  peer->Disconnect(peer);
+  // Session resources are released before its FreeRDP context below.
+}
+struct Server {
+  const Config &config;const Identity &identity;const std::string &data_dir;
+  const volatile std::sig_atomic_t &stop;
+  std::thread worker;std::atomic<bool> done{true};
+  ~Server(){if(worker.joinable())worker.join();}
+};
+BOOL Accepted(freerdp_listener *listener,freerdp_peer *peer) {
+  auto &server=*static_cast<Server *>(listener->info);
+  if (!server.done) return FALSE;
+  if (server.worker.joinable()) server.worker.join();
+  server.done=false;
+  server.worker=std::thread([&server,peer] {
+    {
+      Session session(server.config,server.identity,server.data_dir,peer);
+      RunPeer(session,server.stop);
+    }
+    freerdp_peer_context_free(peer);freerdp_peer_free(peer);server.done=true;
+  });
+  return TRUE;
+}
+}
+bool RunServer(const Config &config,const Identity &identity,const std::string &data_dir,
+               int listener_fd,const volatile std::sig_atomic_t &stop,std::string &error) {
+  WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
+  Server server{config,identity,data_dir,stop,{},true};
+  auto *listener=freerdp_listener_new();
+  if (!listener) return false;
+  listener->info=&server;listener->PeerAccepted=Accepted;
+  const bool opened=listener_fd>=0 ? listener->OpenFromSocket(listener,listener_fd) :
+                                    listener->Open(listener,config.listen_address.c_str(),config.port);
+  if (!opened) {freerdp_listener_free(listener);error="cannot open RDP listener";return false;}
+  while (!stop) {
+    HANDLE events[32]{};
+    DWORD n=listener->GetEventHandles(listener,events,32);
+    if (!n || WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
+        !listener->CheckFileDescriptor(listener)) break;
+  }
+  listener->Close(listener);freerdp_listener_free(listener);
+  return stop;
+}
+bool CheckHealth(const Config &config) {
+  std::string host=config.listen_address;
+  if (host=="0.0.0.0") host="127.0.0.1";
+  if (host=="::") host="::1";
+  addrinfo hints{};hints.ai_socktype=SOCK_STREAM;addrinfo *addresses=nullptr;
+  if (getaddrinfo(host.c_str(),std::to_string(config.port).c_str(),&hints,&addresses)) return false;
+  bool ready=false;
+  for (auto *a=addresses;a && !ready;a=a->ai_next) {
+    int fd=socket(a->ai_family,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    if (fd<0) continue;
+    int rc=connect(fd,a->ai_addr,a->ai_addrlen);
+    pollfd event{fd,POLLOUT,0};int socket_error=0;socklen_t size=sizeof(socket_error);
+    ready=rc==0 || (errno==EINPROGRESS && poll(&event,1,500)>0 &&
+      getsockopt(fd,SOL_SOCKET,SO_ERROR,&socket_error,&size)==0 && socket_error==0);
+    close(fd);
+  }
+  freeaddrinfo(addresses);return ready;
+}
+}

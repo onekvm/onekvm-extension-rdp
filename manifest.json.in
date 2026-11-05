@@ -1,0 +1,275 @@
+{
+  "manifest_version": 1,
+  "id": "rdp",
+  "i18n": {
+    "default": {
+      "name": "RDP",
+      "description": "Connect with an RDP client using H.264 video, AAC audio, and keyboard and mouse control."
+    },
+    "zh": {
+      "name": "RDP",
+      "description": "使用 RDP 客户端接收 H.264 视频、AAC 音频并控制键鼠。"
+    },
+    "zh-TW": {
+      "name": "RDP",
+      "description": "使用 RDP 用戶端接收 H.264 視訊、AAC 音訊並控制鍵鼠。"
+    }
+  },
+  "version": "@VERSION@",
+  "api_version": 2,
+  "architecture": "@ARCH@",
+  "kind": "protocol",
+  "author": "OneKVM",
+  "homepage": "https://github.com/onekvm/onekvm-extension-rdp",
+  "entrypoint": "bin/onekvm-protocol-rdp",
+  "socket_activation": {
+    "address_setting": "listen_address",
+    "port_setting": "port"
+  },
+  "permissions": [
+    "network"
+  ],
+  "capabilities": [
+    "video.encoded",
+    "audio.encoded",
+    "hid"
+  ],
+  "video": {
+    "settings": "all",
+    "mode_select": [
+      "h264"
+    ]
+  },
+  "services": [
+    {
+      "id": "server",
+      "i18n": {
+        "default": {
+          "name": "RDP server",
+          "description": "Remote video, audio, and keyboard and mouse control."
+        },
+        "zh": {
+          "name": "RDP 服务",
+          "description": "远程视频、音频及键鼠控制。"
+        },
+        "zh-TW": {
+          "name": "RDP 服務",
+          "description": "遠端視訊、音訊及鍵鼠控制。"
+        }
+      }
+    }
+  ],
+  "icon": {
+    "source": "lucide",
+    "name": "monitor"
+  },
+  "page": {
+    "title": "RDP",
+    "renderer": "layout",
+    "entrypoint": "web/page.json"
+  },
+  "settings_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "service_enabled",
+      "listen_address",
+      "port",
+      "codec",
+      "fps",
+      "quality_factor",
+      "bitrate_kbps",
+      "initial_qp",
+      "min_qp",
+      "max_qp",
+      "gop",
+      "username",
+      "audio_enabled"
+    ],
+    "properties": {
+      "service_enabled": {
+        "type": "boolean",
+        "title": "RDP server",
+        "i18n": {
+          "default": "RDP server",
+          "zh": "RDP 服务",
+          "zh-TW": "RDP 服務"
+        },
+        "default": true
+      },
+      "listen_address": {
+        "type": "string",
+        "title": "Bind interface",
+        "i18n": {
+          "default": "Bind interface",
+          "zh": "绑定接口",
+          "zh-TW": "綁定介面"
+        },
+        "format": "network-address",
+        "default": "127.0.0.1",
+        "maxLength": 64
+      },
+      "port": {
+        "type": "integer",
+        "title": "Port",
+        "i18n": {
+          "default": "Port",
+          "zh": "端口",
+          "zh-TW": "連接埠"
+        },
+        "default": 3389,
+        "minimum": 1,
+        "maximum": 65535
+      },
+      "codec": {
+        "type": "string",
+        "title": "Video mode",
+        "i18n": {
+          "default": "Video mode",
+          "zh": "视频模式",
+          "zh-TW": "視訊模式"
+        },
+        "enum": [
+          "h264"
+        ],
+        "default": "h264",
+        "readOnly": true
+      },
+      "fps": {
+        "type": "integer",
+        "title": "Frame rate",
+        "i18n": {
+          "default": "Frame rate",
+          "zh": "帧率",
+          "zh-TW": "影格率"
+        },
+        "default": 60,
+        "minimum": 1,
+        "maximum": 60
+      },
+      "quality_factor": {
+        "type": "number",
+        "title": "Quality budget",
+        "i18n": {
+          "default": "Quality budget",
+          "zh": "画质预算",
+          "zh-TW": "畫質預算"
+        },
+        "default": 1.0,
+        "minimum": 0.1,
+        "maximum": 1.0
+      },
+      "bitrate_kbps": {
+        "type": "integer",
+        "title": "Maximum bitrate (kbps)",
+        "i18n": {
+          "default": "Maximum bitrate (kbps)",
+          "zh": "最大码率 (kbps)",
+          "zh-TW": "最大位元率 (kbps)"
+        },
+        "default": 0,
+        "minimum": 0,
+        "maximum": 10000
+      },
+      "initial_qp": {
+        "type": "integer",
+        "title": "Initial QP",
+        "i18n": {
+          "default": "Initial QP",
+          "zh": "初始 QP",
+          "zh-TW": "初始 QP"
+        },
+        "default": 0,
+        "minimum": 0,
+        "maximum": 51
+      },
+      "min_qp": {
+        "type": "integer",
+        "title": "Minimum QP",
+        "i18n": {
+          "default": "Minimum QP",
+          "zh": "最小 QP",
+          "zh-TW": "最小 QP"
+        },
+        "default": 0,
+        "minimum": 0,
+        "maximum": 51
+      },
+      "max_qp": {
+        "type": "integer",
+        "title": "Maximum QP",
+        "i18n": {
+          "default": "Maximum QP",
+          "zh": "最大 QP",
+          "zh-TW": "最大 QP"
+        },
+        "default": 0,
+        "minimum": 0,
+        "maximum": 51
+      },
+      "gop": {
+        "type": "integer",
+        "title": "Keyframe interval",
+        "i18n": {
+          "default": "Keyframe interval",
+          "zh": "关键帧间隔",
+          "zh-TW": "關鍵影格間隔"
+        },
+        "default": 0,
+        "minimum": 0,
+        "maximum": 600
+      },
+      "username": {
+        "type": "string",
+        "title": "Username",
+        "i18n": {
+          "default": "Username",
+          "zh": "用户名",
+          "zh-TW": "使用者名稱"
+        },
+        "default": "onekvm",
+        "maxLength": 128
+      },
+      "password": {
+        "type": "string",
+        "title": "Password",
+        "i18n": {
+          "default": "Password",
+          "zh": "密码",
+          "zh-TW": "密碼"
+        },
+        "format": "password",
+        "default": "",
+        "maxLength": 256
+      },
+      "audio_enabled": {
+        "type": "boolean",
+        "title": "AAC audio",
+        "i18n": {
+          "default": "AAC audio",
+          "zh": "AAC 音频",
+          "zh-TW": "AAC 音訊"
+        },
+        "default": true
+      }
+    }
+  },
+  "secret_fields": [
+    "/password"
+  ],
+  "memory_budget": "12M",
+  "resource_limits": {
+    "memory_max": "64M",
+    "cpu_quota": "80%",
+    "tasks_max": 32,
+    "limit_nofile": 128
+  },
+  "healthcheck": {
+    "type": "exec",
+    "command": [
+      "bin/onekvm-protocol-rdp",
+      "--health"
+    ],
+    "timeout_seconds": 5
+  }
+}
