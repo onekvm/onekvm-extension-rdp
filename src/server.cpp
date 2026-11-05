@@ -2,6 +2,9 @@
 #include "admin_hid.hpp"
 #include "input.hpp"
 #include <freerdp/peer.h>
+#include <freerdp/freerdp.h>
+#include <freerdp/channels/channels.h>
+#include <freerdp/channels/rdpdr.h>
 #include <freerdp/listener.h>
 #include <freerdp/settings.h>
 #include <freerdp/input.h>
@@ -13,8 +16,8 @@
 #include <freerdp/server/rdpsnd.h>
 #include <freerdp/channels/wtsvc.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/wtsapi.h>
-#include <opus/opus.h>
 #include <openssl/crypto.h>
 #include <algorithm>
 #include <array>
@@ -40,6 +43,7 @@ struct Frame {
   std::uint16_t width = 0, height = 0;
   bool keyframe = false;
 };
+struct AudioPacket { std::vector<BYTE> bytes; std::uint64_t pts_usec; };
 struct Session;
 struct Context { rdpContext base; Session *session; };
 Session &Get(rdpContext *c) { return *reinterpret_cast<Context *>(c)->session; }
@@ -59,13 +63,13 @@ struct Session {
   std::uint16_t buttons = 0, width = 0, height = 0;
   UINT32 frame_id = 0, acknowledged = 0;
   bool authenticated = false, active = false, opened = false, caps = false, surface = false;
-  bool audio_ready = false, waiting_keyframe = true;
+  std::atomic<bool> audio_ready{false};
+  bool waiting_keyframe = true;
   std::atomic<bool> failed{false};
   std::mutex mutex;
   std::deque<Frame> frames;
-  std::deque<std::vector<BYTE>> audio;
+  std::deque<AudioPacket> audio;
   std::size_t queued_bytes = 0;
-  OpusDecoder *decoder = nullptr;
   AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
   AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
   std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
@@ -77,14 +81,15 @@ struct Session {
     if (hid && authenticated) {
       std::string ignored;
       (void)hid->SendKeyboard(0,{},ignored);
-      (void)hid->SendAbsoluteMouse(0,0,0,ignored);
+      (void)hid->SendMouse(0,0,ignored);
     }
     reporter.reset();
-    if (sound) { sound->Stop(sound); rdpsnd_server_context_free(sound); }
+    if (sound) rdpsnd_server_context_free(sound);
     if (gfx) rdpgfx_server_context_free(gfx);
     if (vcm) WTSCloseServer(vcm);
-    if (decoder) opus_decoder_destroy(decoder);
     if (wake) CloseHandle(wake);
+    if (authenticated) std::cerr << "RDP session closed: H.264 frames=" << frame_id
+                                << ", acknowledged=" << acknowledged << '\n';
   }
 
   void Video(std::vector<NalPacket> packets) {
@@ -115,7 +120,8 @@ struct Session {
   void Audio(NalPacket packet) {
     std::lock_guard lock(mutex);
     if (audio.size() >= 10) audio.pop_front();
-    audio.emplace_back(packet.data,packet.data+packet.size); SetEvent(wake);
+    audio.push_back({std::vector<BYTE>(packet.data,packet.data+packet.size),packet.pts_usec});
+    SetEvent(wake);
   }
   bool SetupSurface(std::uint16_t w, std::uint16_t h) {
     if (!w || !h) return false;
@@ -136,8 +142,13 @@ struct Session {
     return true;
   }
   bool SendMedia() {
+    if (peer->IsWriteBlocked(peer)) {
+      std::lock_guard lock(mutex);
+      ResetEvent(wake);
+      return true;
+    }
     std::deque<Frame> video;
-    std::deque<std::vector<BYTE>> samples;
+    std::deque<AudioPacket> samples;
     {
       std::lock_guard lock(mutex);
       video.swap(frames); samples.swap(audio); queued_bytes=0; ResetEvent(wake);
@@ -157,13 +168,12 @@ struct Session {
       RDPGFX_END_FRAME_PDU end{frame_id};
       if (gfx->SurfaceFrameCommand(gfx,&cmd,&start,&end)) return false;
     }
-    if (sound && audio_ready && decoder) {
-      std::array<opus_int16,5760*2> pcm_samples{};
+    if (sound && audio_ready) {
       for (auto &packet : samples) {
-        const int n=opus_decode(decoder,packet.data(),static_cast<opus_int32>(packet.size()),
-                                pcm_samples.data(),5760,0);
-        if (n < 0 || sound->SendSamples(sound,pcm_samples.data(),n,
-                                       static_cast<UINT16>(GetTickCount64()))) return false;
+        const auto now=packet.pts_usec/1000;
+        if (sound->SendSamples2(sound,sound->selected_client_format,packet.bytes.data(),
+                                packet.bytes.size(),static_cast<UINT16>(now),
+                                static_cast<UINT32>(now))) return false;
       }
     }
     return true;
@@ -181,8 +191,8 @@ BOOL NewContext(freerdp_peer *peer,rdpContext *ctx) {
   s.vcm=WTSOpenServerA(reinterpret_cast<LPSTR>(ctx));
   return s.wake && s.vcm && s.vcm!=INVALID_HANDLE_VALUE;
 }
-BOOL Logon(freerdp_peer *peer,const SEC_WINNT_AUTH_IDENTITY *,BOOL) {
-  // TLS protects the Client Info credentials; NLA is deliberately not advertised.
+BOOL CheckCredentials(freerdp_peer *peer) {
+  // Client Info has arrived at PostConnect; TLS negotiation precedes credentials.
   auto &s=Get(peer->context);
   auto *settings=peer->context->settings;
   s.authenticated=ConstantEqual(s.config.username,freerdp_settings_get_string(settings,FreeRDP_Username)) &&
@@ -218,9 +228,12 @@ UINT Ack(RdpgfxServerContext *gfx,const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack) {
 }
 void SoundReady(RdpsndServerContext *sound) {
   auto &s=*static_cast<Session *>(sound->data);
+  if (sound->clientVersion<8) return;
   for (UINT16 i=0;i<sound->num_client_formats;++i) {
     if (audio_format_compatible(&s.aac,&sound->client_formats[i])) {
-      s.audio_ready=sound->SelectFormat(sound,i)==CHANNEL_RC_OK;
+      // SendSamples2 forwards already encoded AAC, so no DSP conversion is needed.
+      sound->selected_client_format=i;
+      s.audio_ready=true;
       if (s.audio_ready) std::cerr << "RDP AAC audio negotiated\n";
       return;
     }
@@ -229,7 +242,7 @@ void SoundReady(RdpsndServerContext *sound) {
 }
 BOOL Key(rdpInput *input,UINT16 flags,UINT8 code) {
   auto &s=Get(input->context);
-  if (!s.authenticated || !s.active) return FALSE;
+  if (!s.authenticated || !s.active) return TRUE;
   if (!s.keyboard.Update(flags,code)) return TRUE;
   std::string error;
   return s.hid->SendKeyboard(s.keyboard.Modifiers(),s.keyboard.Keys(),error);
@@ -264,11 +277,13 @@ BOOL Activate(freerdp_peer *peer) {
   if (!s.authenticated || !freerdp_settings_get_bool(peer->context->settings,FreeRDP_SupportGraphicsPipeline))
     return FALSE;
   s.active=true;
+  std::cerr << "RDP activated; graphics channel joined="
+            << WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc") << '\n';
   return TRUE;
 }
 BOOL PostConnect(freerdp_peer *peer) {
   auto &s=Get(peer->context);
-  if (!s.authenticated) return FALSE;
+  if (!CheckCredentials(peer)) return FALSE;
   s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
   s.gfx=rdpgfx_server_context_new(s.vcm);
   if (!s.gfx) return FALSE;
@@ -279,18 +294,23 @@ BOOL PostConnect(freerdp_peer *peer) {
   if (s.config.audio_enabled && info.audio_available &&
       WTSVirtualChannelManagerIsChannelJoined(s.vcm,"rdpsnd")) {
     s.sound=rdpsnd_server_context_new(s.vcm);
-    int opus_error=0;s.decoder=opus_decoder_create(48000,2,&opus_error);
-    if (!s.sound || !s.decoder) return FALSE;
+    if (!s.sound) return FALSE;
     s.sound->data=&s;s.sound->src_format=&s.pcm;
-    s.sound->server_formats=&s.aac;s.sound->num_server_formats=1;
+    // FreeRDP owns and frees the advertised format array.
+    s.sound->server_formats=static_cast<AUDIO_FORMAT *>(std::calloc(1,sizeof(AUDIO_FORMAT)));
+    if (!s.sound->server_formats) return FALSE;
+    s.sound->server_formats[0]=s.aac;s.sound->num_server_formats=1;
     s.sound->latency=40;s.sound->Activated=SoundReady;
-    if (s.sound->Initialize(s.sound,FALSE)!=CHANNEL_RC_OK) return FALSE;
+    // FreeRDP owns the audio worker and joins it before releasing the channel.
+    if (s.sound->Initialize(s.sound,TRUE)!=CHANNEL_RC_OK) return FALSE;
   }
   return TRUE;
 }
 bool Configure(Session &s) {
   auto *settings=s.peer->context->settings;
-  auto boolean=[&](size_t key,BOOL value) { return freerdp_settings_set_bool(settings,key,value); };
+  auto boolean=[&](FreeRDP_Settings_Keys_Bool key,BOOL value) {
+    return freerdp_settings_set_bool(settings,key,value);
+  };
   auto *cert=freerdp_certificate_new_from_file((s.data_dir+"/server.crt").c_str());
   auto *key=freerdp_key_new_from_file((s.data_dir+"/server.key").c_str());
   if (!cert || !key) { freerdp_certificate_free(cert);freerdp_key_free(key);return false; }
@@ -305,26 +325,25 @@ bool Configure(Session &s) {
     boolean(FreeRDP_CompressionEnabled,FALSE) &&
     freerdp_settings_set_uint32(settings,FreeRDP_ColorDepth,32);
 }
-void RunPeer(Session &s,const volatile std::sig_atomic_t &stop) {
+void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic<bool> &shutdown) {
   auto *peer=s.peer;
   peer->ContextSize=sizeof(Context);peer->ContextExtra=&s;peer->ContextNew=NewContext;
   if (!freerdp_peer_context_new(peer)) return;
   if (Configure(s)) {
-    peer->Logon=Logon;peer->PostConnect=PostConnect;peer->Activate=Activate;
+    peer->PostConnect=PostConnect;peer->Activate=Activate;
     auto *input=peer->context->input;
     input->KeyboardEvent=Key;input->MouseEvent=Mouse;input->SynchronizeEvent=Sync;
     if (peer->Initialize(peer)) {
-      while (!stop && !s.failed) {
+      while (!stop && !shutdown && !s.failed) {
         HANDLE events[64]{};
         DWORD n=peer->GetEventHandles(peer,events,60);
         if (!n) break;
         events[n++]=s.wake;events[n++]=WTSVirtualChannelManagerGetEventHandle(s.vcm);
         auto gfx_event=s.gfx ? rdpgfx_server_get_event_handle(s.gfx) : nullptr;
-        auto sound_event=s.sound ? rdpsnd_server_get_event_handle(s.sound) : nullptr;
         if (gfx_event) events[n++]=gfx_event;
-        if (sound_event) events[n++]=sound_event;
         if (WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
-            !peer->CheckFileDescriptor(peer) || !WTSVirtualChannelManagerCheckFileDescriptor(s.vcm)) break;
+            !peer->CheckFileDescriptor(peer) ||
+            !WTSVirtualChannelManagerCheckFileDescriptorEx(s.vcm,FALSE)) break;
         if (s.active && WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc")) {
           const auto state=WTSVirtualChannelManagerGetDrdynvcState(s.vcm);
           if (state==DRDYNVC_STATE_NONE) {
@@ -332,12 +351,11 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop) {
           } else if (state==DRDYNVC_STATE_READY && !s.opened) {
             s.opened=s.gfx->Open(s.gfx);
             if (!s.opened) break;
+            std::cerr << "RDP graphics channel opened\n";
           }
         }
         if (gfx_event && WaitForSingleObject(gfx_event,0)==WAIT_OBJECT_0 &&
             rdpgfx_server_handle_messages(s.gfx)!=CHANNEL_RC_OK) break;
-        if (sound_event && WaitForSingleObject(sound_event,0)==WAIT_OBJECT_0 &&
-            rdpsnd_server_handle_messages(s.sound)!=CHANNEL_RC_OK) break;
         if (s.active && s.caps && !s.media) {
           std::string error;
           s.reporter=std::make_unique<SessionReporter>(s.config.media_socket,s.identity,
@@ -366,7 +384,8 @@ struct Server {
   const Config &config;const Identity &identity;const std::string &data_dir;
   const volatile std::sig_atomic_t &stop;
   std::thread worker;std::atomic<bool> done{true};
-  ~Server(){if(worker.joinable())worker.join();}
+  std::atomic<bool> shutdown{false};
+  ~Server(){shutdown=true;if(worker.joinable())worker.join();}
 };
 BOOL Accepted(freerdp_listener *listener,freerdp_peer *peer) {
   auto &server=*static_cast<Server *>(listener->info);
@@ -376,7 +395,7 @@ BOOL Accepted(freerdp_listener *listener,freerdp_peer *peer) {
   server.worker=std::thread([&server,peer] {
     {
       Session session(server.config,server.identity,server.data_dir,peer);
-      RunPeer(session,server.stop);
+      RunPeer(session,server.stop,server.shutdown);
     }
     freerdp_peer_context_free(peer);freerdp_peer_free(peer);server.done=true;
   });
@@ -385,8 +404,11 @@ BOOL Accepted(freerdp_listener *listener,freerdp_peer *peer) {
 }
 bool RunServer(const Config &config,const Identity &identity,const std::string &data_dir,
                int listener_fd,const volatile std::sig_atomic_t &stop,std::string &error) {
-  WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
-  Server server{config,identity,data_dir,stop,{},true};
+  if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi())) {
+    error="cannot initialize RDP virtual channels";
+    return false;
+  }
+  Server server{config,identity,data_dir,stop,{},true,false};
   auto *listener=freerdp_listener_new();
   if (!listener) return false;
   listener->info=&server;listener->PeerAccepted=Accepted;

@@ -22,10 +22,6 @@
   "author": "OneKVM",
   "homepage": "https://github.com/onekvm/onekvm-extension-rdp",
   "entrypoint": "bin/onekvm-protocol-rdp",
-  "socket_activation": {
-    "address_setting": "listen_address",
-    "port_setting": "port"
-  },
   "permissions": [
     "network"
   ],
@@ -34,12 +30,6 @@
     "audio.encoded",
     "hid"
   ],
-  "video": {
-    "settings": "all",
-    "mode_select": [
-      "h264"
-    ]
-  },
   "services": [
     {
       "id": "server",
@@ -76,13 +66,6 @@
       "listen_address",
       "port",
       "codec",
-      "fps",
-      "quality_factor",
-      "bitrate_kbps",
-      "initial_qp",
-      "min_qp",
-      "max_qp",
-      "gop",
       "username",
       "audio_enabled"
     ],
@@ -134,90 +117,6 @@
         ],
         "default": "h264",
         "readOnly": true
-      },
-      "fps": {
-        "type": "integer",
-        "title": "Frame rate",
-        "i18n": {
-          "default": "Frame rate",
-          "zh": "帧率",
-          "zh-TW": "影格率"
-        },
-        "default": 60,
-        "minimum": 1,
-        "maximum": 60
-      },
-      "quality_factor": {
-        "type": "number",
-        "title": "Quality budget",
-        "i18n": {
-          "default": "Quality budget",
-          "zh": "画质预算",
-          "zh-TW": "畫質預算"
-        },
-        "default": 1.0,
-        "minimum": 0.1,
-        "maximum": 1.0
-      },
-      "bitrate_kbps": {
-        "type": "integer",
-        "title": "Maximum bitrate (kbps)",
-        "i18n": {
-          "default": "Maximum bitrate (kbps)",
-          "zh": "最大码率 (kbps)",
-          "zh-TW": "最大位元率 (kbps)"
-        },
-        "default": 0,
-        "minimum": 0,
-        "maximum": 10000
-      },
-      "initial_qp": {
-        "type": "integer",
-        "title": "Initial QP",
-        "i18n": {
-          "default": "Initial QP",
-          "zh": "初始 QP",
-          "zh-TW": "初始 QP"
-        },
-        "default": 0,
-        "minimum": 0,
-        "maximum": 51
-      },
-      "min_qp": {
-        "type": "integer",
-        "title": "Minimum QP",
-        "i18n": {
-          "default": "Minimum QP",
-          "zh": "最小 QP",
-          "zh-TW": "最小 QP"
-        },
-        "default": 0,
-        "minimum": 0,
-        "maximum": 51
-      },
-      "max_qp": {
-        "type": "integer",
-        "title": "Maximum QP",
-        "i18n": {
-          "default": "Maximum QP",
-          "zh": "最大 QP",
-          "zh-TW": "最大 QP"
-        },
-        "default": 0,
-        "minimum": 0,
-        "maximum": 51
-      },
-      "gop": {
-        "type": "integer",
-        "title": "Keyframe interval",
-        "i18n": {
-          "default": "Keyframe interval",
-          "zh": "关键帧间隔",
-          "zh-TW": "關鍵影格間隔"
-        },
-        "default": 0,
-        "minimum": 0,
-        "maximum": 600
       },
       "username": {
         "type": "string",

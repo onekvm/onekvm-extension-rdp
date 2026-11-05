@@ -10,12 +10,11 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 pkg_check_modules(RDP REQUIRED IMPORTED_TARGET freerdp3 freerdp-server3 winpr3)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c)
-pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
 add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp
   src/protocol_ipc.cpp src/admin_hid.cpp src/input.cpp src/tls.cpp)
 target_compile_options(onekvm-protocol-rdp PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(onekvm-protocol-rdp PRIVATE PkgConfig::RDP PkgConfig::JSON
-  PkgConfig::OPUS OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+  OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 set(VERSION ${ONEKVM_EXTENSION_VERSION})
 set(ARCH ${ONEKVM_EXTENSION_ARCH})
 configure_file(manifest.json.in manifest.json @ONLY)

@@ -51,6 +51,7 @@ struct Frame {
   std::shared_ptr<void> owner;
   const std::uint8_t *data = nullptr;
   std::size_t size = 0;
+  std::uint64_t pts_usec = 0;
 };
 
 std::uint16_t ReadBE16(const std::uint8_t *data) {
@@ -108,7 +109,7 @@ struct RingLease {
   }
 };
 
-bool IsCodec(std::uint8_t value) { return value >= 1 && value <= 4; }
+bool IsCodec(std::uint8_t value) { return value >= 1 && value <= 6; }
 
 bool WriteAll(int fd, std::string_view data, std::string &error) {
   while (!data.empty()) {
@@ -216,7 +217,7 @@ std::string SubscriptionJSON(const Identity &identity, std::string_view video,
     }
   }
   if (video == "encoded" && audio_enabled)
-    request += ",\"audio\":\"opus\"";
+    request += ",\"audio\":\"aac\"";
   if (shared_ring)
     request += ",\"transport\":\"shm-ring-v1\"";
   if (!track_session)
@@ -372,7 +373,8 @@ Frame TakeNextFrame(const std::shared_ptr<RingMapping> &ring) {
       auto *state = reinterpret_cast<std::uint32_t *>(ring->memory + offset);
       if (__atomic_load_n(state, __ATOMIC_ACQUIRE) != kRingStateReady)
         continue;
-      const auto sequence = ReadLE64(ring->memory + offset + 8);
+      const auto producer_order = ReadLE64(ring->memory + offset + 40);
+      const auto sequence = producer_order ? producer_order : ReadLE64(ring->memory + offset + 8);
       if (selected < 0 || sequence < oldest_sequence) {
         selected = static_cast<int>(index);
         oldest_sequence = sequence;
@@ -400,7 +402,7 @@ Frame TakeNextFrame(const std::shared_ptr<RingMapping> &ring) {
     const auto width = ReadLE16(header + 28);
     const auto height = ReadLE16(header + 30);
     const auto codec = static_cast<Codec>(header[32]);
-    const bool audio = codec == Codec::kOpus;
+    const bool audio = codec == Codec::kOpus || codec == Codec::kAAC || codec == Codec::kPCM;
     if (payload_size == 0 || payload_size > ring->slot_capacity ||
         !IsCodec(header[32]) || (!audio && (width == 0 || height == 0))) {
       __atomic_store_n(selected_state, kRingStateFree, __ATOMIC_RELEASE);
@@ -411,7 +413,7 @@ Frame TakeNextFrame(const std::shared_ptr<RingMapping> &ring) {
     lease->state = selected_state;
     return Frame{ReadLE64(header + 8), codec, ReadLE32(header + 24), width,
                  height, header[33] != 0, true, lease,
-                 header + kRingSlotHeaderSize, payload_size};
+                 header + kRingSlotHeaderSize, payload_size, ReadLE64(header + 16)};
   }
   return {};
 }
@@ -433,6 +435,8 @@ bool ReadFrame(int fd, Frame &frame, std::string &error) {
   frame.sequence =
       (static_cast<std::uint64_t>(ReadBE32(header.data() + 8)) << 32U) |
       ReadBE32(header.data() + 12);
+  frame.pts_usec = (static_cast<std::uint64_t>(ReadBE32(header.data() + 16)) << 32U) |
+                  ReadBE32(header.data() + 20);
   frame.codec = static_cast<Codec>(header[5]);
   frame.duration_us = ReadBE32(header.data() + 24);
   frame.width = ReadBE16(header.data() + 28);
@@ -575,6 +579,10 @@ const char *CodecName(Codec codec) {
     return "mjpeg";
   case Codec::kOpus:
     return "opus";
+  case Codec::kAAC:
+    return "aac";
+  case Codec::kPCM:
+    return "pcm";
   }
   return "unknown";
 }
@@ -703,12 +711,17 @@ void MediaSubscription::Run() {
       } else if (!ReadFrame(fd, frame, error)) {
         break;
       }
-      if (frame.codec == Codec::kOpus) {
+      if (frame.codec == Codec::kAAC) {
+        if (frame.width != 48000 || frame.height != 2) {
+          fatal_callback_("AAC input must be 48 kHz stereo");
+          stopping_.store(true);
+          break;
+        }
         if (audio_callback_) {
           auto copy = std::make_shared<std::vector<std::uint8_t>>(
               frame.data, frame.data + frame.size);
           audio_callback_({copy, copy->data(), copy->size(), frame.duration_us,
-                           true, false});
+                           true, false, frame.width, frame.height, frame.pts_usec});
           notify_callback_();
         }
         continue;
@@ -741,7 +754,7 @@ void MediaSubscription::Run() {
         packets.push_back({frame.owner, frame.data + spans[index].offset,
                            spans[index].size, frame.duration_us,
                            index + 1 == spans.size(), frame.keyframe,
-                           frame.width, frame.height});
+                           frame.width, frame.height, frame.pts_usec});
       }
       frame_callback_(std::move(packets));
       notify_callback_();

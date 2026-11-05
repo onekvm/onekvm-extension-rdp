@@ -7,7 +7,7 @@ ONEKVM_COMPONENT_SRCREV ??= ""
 SRC_URI = "${ONEKVM_COMPONENT_GIT_URI}"
 SRCREV = "${ONEKVM_COMPONENT_SRCREV}"
 inherit cmake pkgconfig onekvm-extension
-DEPENDS = "json-c opus openssl onekvm-freerdp"
+DEPENDS = "json-c openssl onekvm-freerdp"
 ONEKVM_EXTENSION_ID = "rdp"
 ONEKVM_EXTENSION_API_VERSION = "2"
 ONEKVM_EXTENSION_MANIFEST_TEMPLATE = "${S}/manifest.json.in"

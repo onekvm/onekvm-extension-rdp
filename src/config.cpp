@@ -15,7 +15,7 @@ std::string DefaultConfigPath() {
 bool ValidateConfig(const Config &c, std::string &error) {
   if (c.port < 1 || c.port > 65535 || c.listen_address.empty() ||
       c.listen_address.size() > 64 || c.username.empty() || c.username.size() > 128 ||
-      c.password.size() > 256 || c.video.fps < 1 || c.video.fps > 60 ||
+      c.password.size() > 256 || c.video.fps < 0 || c.video.fps > 60 ||
       !std::isfinite(c.video.quality_factor) || c.video.quality_factor < 0.1 ||
       c.video.quality_factor > 1 || c.video.bitrate_kbps < 0 ||
       c.video.bitrate_kbps > 10000 || c.video.gop < 0 || c.video.gop > 600 ||
@@ -69,8 +69,7 @@ bool LoadConfig(const std::string &path, Config &c, std::string &error) {
   };
   if (valid) {
     static const std::set<std::string> allowed = {"service_enabled", "listen_address", "port",
-      "username", "password", "audio_enabled", "codec", "fps", "quality_factor", "bitrate_kbps",
-      "initial_qp", "min_qp", "max_qp", "gop"};
+      "username", "password", "audio_enabled", "codec"};
     json_object_object_foreach(root, key, value) {
       (void)value; if (!allowed.contains(key)) valid = false;
     }
@@ -78,16 +77,7 @@ bool LoadConfig(const std::string &path, Config &c, std::string &error) {
     valid = valid && boolean("service_enabled", c.service_enabled) &&
       boolean("audio_enabled", c.audio_enabled) && string("listen_address", c.listen_address) &&
       string("username", c.username) && string("password", c.password) && string("codec", codec) &&
-      codec == "h264" && integer("port", c.port) && integer("fps", c.video.fps) &&
-      integer("bitrate_kbps", c.video.bitrate_kbps) && integer("gop", c.video.gop) &&
-      integer("initial_qp", c.video.initial_qp) && integer("min_qp", c.video.min_qp) &&
-      integer("max_qp", c.video.max_qp);
-    json_object *quality = nullptr;
-    if (json_object_object_get_ex(root, "quality_factor", &quality)) {
-      valid = valid && (json_object_is_type(quality, json_type_double) ||
-                        json_object_is_type(quality, json_type_int));
-      c.video.quality_factor = json_object_get_double(quality);
-    }
+      codec == "h264" && integer("port", c.port);
   }
   if (root) json_object_put(root);
   if (!valid) { error = "invalid RDP configuration"; return false; }

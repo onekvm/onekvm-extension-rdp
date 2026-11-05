@@ -26,13 +26,6 @@
       "columns": 1,
       "settings": [
         "codec",
-        "fps",
-        "quality_factor",
-        "bitrate_kbps",
-        "initial_qp",
-        "min_qp",
-        "max_qp",
-        "gop",
         "audio_enabled"
       ]
     },

@@ -11,7 +11,7 @@
 
 namespace onekvm::rdp {
 
-enum class Codec : std::uint8_t { kH264 = 1, kH265 = 2, kMJPEG = 3, kOpus = 4 };
+enum class Codec : std::uint8_t { kH264 = 1, kH265 = 2, kMJPEG = 3, kOpus = 4, kAAC = 5, kPCM = 6 };
 
 struct Identity {
   std::string extension_id;
@@ -51,6 +51,7 @@ struct NalPacket {
   bool keyframe = false;
   std::uint16_t width = 0;
   std::uint16_t height = 0;
+  std::uint64_t pts_usec = 0;
 };
 
 bool LoadIdentity(Identity &identity, std::string &error);
