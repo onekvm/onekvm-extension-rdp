@@ -29,6 +29,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <netdb.h>
 #include <poll.h>
@@ -73,7 +74,7 @@ struct Session {
   std::size_t queued_bytes = 0;
   AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
   AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
-  std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> graphics_started;
 
   Session(const Config &c, const Identity &i, const std::string &d, freerdp_peer *p)
     : config(c), identity(i), data_dir(d), peer(p) {}
@@ -297,6 +298,8 @@ BOOL Activate(freerdp_peer *peer) {
 BOOL PostConnect(freerdp_peer *peer) {
   auto &s=Get(peer->context);
   if (!s.authenticated && !CheckCredentials(peer)) return FALSE;
+  // Credential prompts can outlast graphics negotiation's timeout.
+  s.graphics_started=std::chrono::steady_clock::now();
   s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
   s.gfx=rdpgfx_server_context_new(s.vcm);
   if (!s.gfx) return FALSE;
@@ -384,7 +387,8 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
           s.media->Start();
         }
         if (s.caps && !s.SendMedia()) break;
-        if (!s.caps && std::chrono::steady_clock::now()-s.created>std::chrono::seconds(15)) {
+        if (!s.caps && s.graphics_started &&
+            std::chrono::steady_clock::now()-*s.graphics_started>std::chrono::seconds(15)) {
           std::cerr << "RDP H.264 negotiation timed out\n";break;
         }
       }

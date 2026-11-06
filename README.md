@@ -45,3 +45,5 @@ desktop clients and codecs used for software video transcoding. Install the
 extension and its runtime dependencies, then activate it with the normal
 extension management interface. The extension is GPL-3.0-only; FreeRDP is
 Apache-2.0.
+
+Protocol lifecycle and timeouts: [session lifecycle](docs/session-lifecycle.md).
