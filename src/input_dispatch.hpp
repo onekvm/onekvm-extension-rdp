@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -45,11 +44,12 @@ public:
 private:
   void Run();
   void Fail(std::string error);
+  void Notify();
   Sender sender_;
   Failure failure_;
   const bool asynchronous_;
   std::mutex mutex_;
-  std::condition_variable changed_;
+  int wake_fd_ = -1;
   std::deque<HIDReport> reports_;
   bool stopping_ = false;
   std::thread worker_;

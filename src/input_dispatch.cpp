@@ -1,4 +1,10 @@
 #include "input_dispatch.hpp"
+#include <cerrno>
+#include <cstring>
+#include <optional>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 namespace onekvm::rdp {
 namespace {
@@ -11,7 +17,14 @@ bool IsMotion(const HIDReport &report) {
 InputDispatcher::InputDispatcher(Sender sender, Failure failure, bool asynchronous)
     : sender_(std::move(sender)), failure_(std::move(failure)),
       asynchronous_(asynchronous) {
-  if (asynchronous_) worker_ = std::thread([this] { Run(); });
+  if (asynchronous_) {
+    wake_fd_=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (wake_fd_<0) {
+      stopping_=true;failure_(std::string("create RDP input event: ")+std::strerror(errno));
+      return;
+    }
+    worker_ = std::thread([this] { Run(); });
+  }
 }
 
 InputDispatcher::~InputDispatcher() { Stop(); }
@@ -22,8 +35,16 @@ void InputDispatcher::Stop() {
     stopping_ = true;
     reports_.clear();
   }
-  changed_.notify_one();
+  Notify();
   if (worker_.joinable()) worker_.join();
+  if (wake_fd_>=0) { close(wake_fd_);wake_fd_=-1; }
+}
+
+void InputDispatcher::Notify() {
+  if (wake_fd_<0) return;
+  const std::uint64_t value=1;
+  ssize_t result;
+  do { result=write(wake_fd_,&value,sizeof(value)); } while (result<0 && errno==EINTR);
 }
 
 void InputDispatcher::Fail(std::string error) {
@@ -32,7 +53,7 @@ void InputDispatcher::Fail(std::string error) {
     stopping_ = true;
     reports_.clear();
   }
-  changed_.notify_one();
+  Notify();
   failure_(std::move(error));
 }
 
@@ -60,39 +81,52 @@ bool InputDispatcher::Submit(HIDReport report) {
         stopping_ = true;
         reports_.clear();
         lock.unlock();
-        changed_.notify_one();
+        Notify();
         failure_("RDP input queue is full");
         return false;
       }
       reports_.push_back(std::move(report));
+      lock.unlock();
+      Notify();
     }
   }
-  changed_.notify_one();
   return true;
 }
 
 void InputDispatcher::Run() {
   auto next_motion = std::chrono::steady_clock::now();
-  std::unique_lock lock(mutex_);
-  while (!stopping_) {
-    changed_.wait(lock,[this] { return stopping_ || !reports_.empty(); });
-    if (stopping_) break;
-    // A barrier behind the pending move flushes it immediately, preserving
-    // order without imposing a motion timer on clicks or keyboard input.
-    if (reports_.size() == 1 && IsMotion(reports_.front()) &&
-        std::chrono::steady_clock::now() < next_motion) {
-      changed_.wait_until(lock,next_motion,[this] {
-        return stopping_ || reports_.size() > 1;
-      });
-      if (stopping_) break;
+  for (;;) {
+    std::optional<HIDReport> report;
+    int timeout=-1;
+    {
+      std::lock_guard lock(mutex_);
+      if (stopping_) return;
+      std::uint64_t notifications=0;
+      while (read(wake_fd_,&notifications,sizeof(notifications))>0) {}
+      if (!reports_.empty()) {
+        const auto now=std::chrono::steady_clock::now();
+        // A barrier flushes preceding motion immediately. Only a lone move
+        // waits for cadence. poll uses a rounded-up, recomputed deadline,
+        // avoiding timed-condition-variable failures on musl/RISC-V.
+        if (reports_.size()==1 && IsMotion(reports_.front()) && now<next_motion) {
+          timeout=static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(next_motion-now).count());
+        } else {
+          report=std::move(reports_.front());reports_.pop_front();
+          if (IsMotion(*report)) next_motion=now+kMotionInterval;
+        }
+      }
     }
-    auto report = std::move(reports_.front());
-    reports_.pop_front();
-    if (IsMotion(report)) next_motion = std::chrono::steady_clock::now()+kMotionInterval;
-    lock.unlock();
-    std::string error;
-    if (!sender_(report,error)) { Fail(std::move(error)); return; }
-    lock.lock();
+    if (report) {
+      std::string error;
+      if (!sender_(*report,error)) { Fail(std::move(error));return; }
+      continue;
+    }
+    pollfd wake{wake_fd_,POLLIN,0};
+    const auto result=poll(&wake,1,timeout);
+    if (result<0 && errno==EINTR) continue;
+    if (result<0 || (wake.revents&(POLLERR|POLLHUP|POLLNVAL))) {
+      Fail("RDP input wake failed");return;
+    }
   }
 }
 

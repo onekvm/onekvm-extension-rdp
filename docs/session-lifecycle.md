@@ -84,6 +84,9 @@ to 60 reports per second. Keyboard, button and wheel reports are barriers: they
 preserve their order and flush any preceding motion without waiting for its
 cadence timer. This follows VNC's separate pointer worker/coalescing approach
 while keeping keyboard and pointer ordering in a single RDP queue.
+Use eventfd/poll for worker wakeups and motion deadlines; timed C++ condition
+variables have a known early-return failure on musl/RISC-V. Recompute the
+deadline after every wake, and test cadence with a fast HID sink on the target.
 
 The queue holds at most 128 reports. Overload or HID failure fails the session
 instead of blocking its transport or silently losing an input release. On

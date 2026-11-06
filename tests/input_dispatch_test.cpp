@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <poll.h>
 
 using namespace onekvm::rdp;
 using namespace std::chrono_literals;
@@ -40,20 +41,48 @@ struct Sink {
     std::lock_guard lock(mutex);errors.push_back(std::move(error));changed.notify_all();
   }
   void WaitEntered() {
-    std::unique_lock lock(mutex);
-    assert(changed.wait_for(lock,3s,[&] { return entered; }));
+    Wait([&] { return entered; });
   }
   void Unblock() {
     std::lock_guard lock(mutex);blocked=false;changed.notify_all();
   }
   void WaitReports(std::size_t count) {
-    std::unique_lock lock(mutex);
-    assert(changed.wait_for(lock,3s,[&] { return reports.size()>=count; }));
+    Wait([&] { return reports.size()>=count; });
+  }
+  template<typename Predicate> void Wait(Predicate ready) {
+    const auto deadline=std::chrono::steady_clock::now()+3s;
+    for (;;) {
+      { std::lock_guard lock(mutex);if (ready()) return; }
+      assert(std::chrono::steady_clock::now()<deadline);poll(nullptr,0,1);
+    }
   }
 };
 }
 
 int main() {
+  {
+    std::mutex mutex;
+    std::vector<std::chrono::steady_clock::time_point> times;
+    std::uint16_t last=0;
+    InputDispatcher input([&](const HIDReport &r,std::string &) {
+      std::lock_guard lock(mutex);times.push_back(std::chrono::steady_clock::now());last=r.x;return true;
+    },[](std::string) { assert(false); });
+    const auto start=std::chrono::steady_clock::now();
+    for (unsigned i=0;i<200;++i) {
+      assert(input.Submit(Move(i)));poll(nullptr,0,1);
+    }
+    assert(input.Submit(Move(999)));
+    const auto deadline=std::chrono::steady_clock::now()+1s;
+    for (;;) {
+      { std::lock_guard lock(mutex);if (last==999) break; }
+      assert(std::chrono::steady_clock::now()<deadline);poll(nullptr,0,1);
+    }
+    input.Stop();
+    assert(times.size()>=2);
+    const auto elapsed=std::chrono::duration<double>(times.back()-start).count();
+    assert(times.size()<=static_cast<std::size_t>(elapsed*60)+2);
+    for (std::size_t i=1;i<times.size();++i) assert(times[i]-times[i-1]>=16ms);
+  }
   {
     Sink sink;
     InputDispatcher input([&](auto &r,auto &e) { return sink.Send(r,e); },
@@ -101,10 +130,7 @@ int main() {
     InputDispatcher input([&](auto &r,auto &e) { return sink.Send(r,e); },
                           [&](auto e) { sink.Failed(std::move(e)); });
     assert(input.Submit(Key(4)));
-    {
-      std::unique_lock lock(sink.mutex);
-      assert(sink.changed.wait_for(lock,3s,[&] { return !sink.errors.empty(); }));
-    }
+    sink.Wait([&] { return !sink.errors.empty(); });
     assert(!input.Submit(Key(0)));input.Stop();
     assert(sink.errors==std::vector<std::string>{"HID unavailable"});
   }
