@@ -2,6 +2,7 @@
 #include "auth.hpp"
 #include "admin_hid.hpp"
 #include "input.hpp"
+#include "input_dispatch.hpp"
 #include <freerdp/peer.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/channels/channels.h>
@@ -61,10 +62,13 @@ struct Session {
   RdpgfxServerContext *gfx = nullptr;
   RdpsndServerContext *sound = nullptr;
   std::unique_ptr<AdminHID> hid;
+  std::unique_ptr<InputDispatcher> input;
   std::unique_ptr<MediaSubscription> media;
   std::unique_ptr<SessionReporter> reporter;
   Keyboard keyboard;
   std::uint16_t buttons = 0, width = 0, height = 0;
+  std::uint16_t pointer_x = 0, pointer_y = 0;
+  bool pointer_used = false;
   UINT32 frame_id = 0, acknowledged = 0;
   bool authenticated = false, active = false, opened = false, caps = false, surface = false;
   std::atomic<bool> audio_ready{false};
@@ -78,6 +82,7 @@ struct Session {
   AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
   std::optional<std::chrono::steady_clock::time_point> graphics_started;
   const bool diagnostics = std::getenv("ONEKVM_RDP_DIAGNOSTICS") != nullptr;
+  const bool legacy_input = std::getenv("ONEKVM_RDP_LEGACY_INPUT") != nullptr;
   const bool legacy_video_queue = std::getenv("ONEKVM_RDP_LEGACY_VIDEO_QUEUE") != nullptr;
   const std::size_t max_queued_frames = legacy_video_queue ? 4 : 16;
   std::atomic<std::uint64_t> input_frames{0}, dropped_frames{0}, keyframes{0};
@@ -107,6 +112,7 @@ struct Session {
     std::cerr << "RDP timing tick_ms=" << (tick_before+tick_after)/2 << " epoch_us=" << epoch_us
       << " clock_span_ms=" << tick_after-tick_before
       << " queue_limit=" << max_queued_frames << " single_frame=" << !legacy_video_queue
+      << " async_input=" << !legacy_input
       << " ms=" << elapsed << " input=" << incoming-last_input
       << " sent=" << frame_id-last_sent << " ack=" << acknowledged-last_ack
       << " dropped=" << dropped-last_dropped << " keyframes=" << keys-last_keys
@@ -121,9 +127,13 @@ struct Session {
     : config(c), identity(i), data_dir(d), peer(p) {}
   ~Session() {
     if (media) media->Stop();
+    // Join the HID worker before neutral reports; a late queued press must
+    // never arrive after disconnect releases the keyboard and mouse.
+    input.reset();
     if (hid && authenticated) {
       std::string ignored;
       (void)hid->SendKeyboard(0,{},ignored);
+      if (pointer_used) (void)hid->SendAbsoluteMouse(0,pointer_x,pointer_y,ignored);
       (void)hid->SendMouse(0,0,ignored);
     }
     reporter.reset();
@@ -311,14 +321,14 @@ BOOL Key(rdpInput *input,UINT16 flags,UINT8 code) {
   auto &s=Get(input->context);
   if (!s.authenticated || !s.active) return TRUE;
   if (!s.keyboard.Update(flags,code)) return TRUE;
-  std::string error;
-  return s.hid->SendKeyboard(s.keyboard.Modifiers(),s.keyboard.Keys(),error);
+  HIDReport report;
+  report.modifiers=s.keyboard.Modifiers();report.keys=s.keyboard.Keys();
+  return s.input->Submit(std::move(report));
 }
 BOOL Sync(rdpInput *input,UINT32) {
   auto &s=Get(input->context);
   s.keyboard.Clear();
-  std::string error;
-  return !s.hid || s.hid->SendKeyboard(0,{},error);
+  return !s.input || s.input->Submit({});
 }
 BOOL Mouse(rdpInput *input,UINT16 flags,UINT16 x,UINT16 y) {
   auto &s=Get(input->context);
@@ -330,14 +340,21 @@ BOOL Mouse(rdpInput *input,UINT16 flags,UINT16 x,UINT16 y) {
       else s.buttons&=~button;
     }
   }
-  std::string error;
+  HIDReport report;
+  report.buttons=s.buttons;
   if (flags&PTR_FLAGS_WHEEL) {
     int rotation=flags&0x1ff;
     if (rotation&0x100) rotation-=512;
-    return s.hid->SendMouse(s.buttons,static_cast<std::int8_t>(std::clamp(rotation/120,-127,127)),error);
+    report.kind=HIDReport::Kind::RelativeMouse;
+    report.wheel=static_cast<std::int8_t>(std::clamp(rotation/120,-127,127));
+  } else {
+    report.kind=HIDReport::Kind::AbsoluteMouse;
+    report.x=AbsoluteCoordinate(x,s.width);report.y=AbsoluteCoordinate(y,s.height);
+    s.pointer_x=report.x;s.pointer_y=report.y;s.pointer_used=true;
+    report.motion_only=(flags&PTR_FLAGS_MOVE) &&
+      !(flags&(PTR_FLAGS_BUTTON1|PTR_FLAGS_BUTTON2|PTR_FLAGS_BUTTON3));
   }
-  return s.hid->SendAbsoluteMouse(s.buttons,AbsoluteCoordinate(x,s.width),
-                                 AbsoluteCoordinate(y,s.height),error);
+  return s.input->Submit(std::move(report));
 }
 BOOL Activate(freerdp_peer *peer) {
   auto &s=Get(peer->context);
@@ -354,6 +371,28 @@ BOOL PostConnect(freerdp_peer *peer) {
   // Credential prompts can outlast graphics negotiation's timeout.
   s.graphics_started=std::chrono::steady_clock::now();
   s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
+  s.input=std::make_unique<InputDispatcher>(
+    [&s](const HIDReport &report,std::string &error) {
+      bool sent=false;
+      switch (report.kind) {
+      case HIDReport::Kind::Keyboard:
+        sent=s.hid->SendKeyboard(report.modifiers,report.keys,error);break;
+      case HIDReport::Kind::AbsoluteMouse:
+        sent=s.hid->SendAbsoluteMouse(report.buttons,report.x,report.y,error);break;
+      case HIDReport::Kind::RelativeMouse:
+        sent=s.hid->SendMouse(report.buttons,report.wheel,error);break;
+      }
+      if (s.diagnostics && report.kind==HIDReport::Kind::Keyboard) {
+        const auto epoch=std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+        // No key codes, modifiers, text or credentials in diagnostic logs.
+        std::cerr << "RDP keyboard delivered epoch_us=" << epoch << " ok=" << sent << '\n';
+      }
+      return sent;
+    },
+    [&s](std::string error) {
+      std::cerr << error << '\n';s.failed=true;SetEvent(s.wake);
+    },!s.legacy_input);
   s.gfx=rdpgfx_server_context_new(s.vcm);
   if (!s.gfx) return FALSE;
   s.gfx->rdpcontext=peer->context;s.gfx->custom=&s;s.gfx->CapsAdvertise=Caps;s.gfx->FrameAcknowledge=Ack;

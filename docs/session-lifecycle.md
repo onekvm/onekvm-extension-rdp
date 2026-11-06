@@ -57,3 +57,23 @@ Use paired WinPR/realtime samples and independently calibrated machine clocks
 for transport latency analysis. The encoded-frame callback to client decode
 boundary excludes HDMI capture, input forwarding and physical presentation;
 it cannot establish full keyboard-to-screen latency.
+
+## Input dispatch
+
+FreeRDP input callbacks enqueue HID reports without waiting for the admin HTTP
+API. A dedicated session worker forwards them in order. Consecutive absolute
+motion reports with unchanged buttons share one pending position, paced at up
+to 60 reports per second. Keyboard, button and wheel reports are barriers: they
+preserve their order and flush any preceding motion without waiting for its
+cadence timer. This follows VNC's separate pointer worker/coalescing approach
+while keeping keyboard and pointer ordering in a single RDP queue.
+
+The queue holds at most 128 reports. Overload or HID failure fails the session
+instead of blocking its transport or silently losing an input release. On
+disconnect, cancel pending actions and join the worker before sending neutral
+keyboard/mouse reports; no late queued press may follow those releases.
+
+`ONEKVM_RDP_LEGACY_INPUT=1` selects synchronous, uncoalesced input for controlled
+comparisons using the same binary. It is unset in normal operation. Validate
+bursts with a slow HID sink, keyboard/button/wheel ordering, queue overload and
+disconnect release, as well as video throughput while input is active.
