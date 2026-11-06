@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -44,6 +45,7 @@ struct Frame {
   std::vector<BYTE> bytes;
   std::uint16_t width = 0, height = 0;
   bool keyframe = false;
+  UINT32 timestamp = 0;
 };
 struct AudioPacket { std::vector<BYTE> bytes; std::uint64_t pts_usec; };
 struct Session;
@@ -75,6 +77,45 @@ struct Session {
   AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
   AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
   std::optional<std::chrono::steady_clock::time_point> graphics_started;
+  const bool diagnostics = std::getenv("ONEKVM_RDP_DIAGNOSTICS") != nullptr;
+  const bool legacy_video_queue = std::getenv("ONEKVM_RDP_LEGACY_VIDEO_QUEUE") != nullptr;
+  const std::size_t max_queued_frames = legacy_video_queue ? 4 : 16;
+  std::atomic<std::uint64_t> input_frames{0}, dropped_frames{0}, keyframes{0};
+  std::uint64_t peer_us=0, channel_us=0, gfx_us=0, send_us=0;
+  std::uint64_t last_input=0,last_dropped=0,last_keys=0;
+  UINT32 last_sent=0,last_ack=0;
+  std::chrono::steady_clock::time_point last_report=std::chrono::steady_clock::now();
+
+  template<typename Function> auto Measure(std::uint64_t &elapsed,Function function) {
+    if (!diagnostics) return function();
+    const auto start=std::chrono::steady_clock::now();
+    auto result=function();
+    elapsed+=std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now()-start).count();
+    return result;
+  }
+  void Report() {
+    if (!diagnostics || !caps) return;
+    const auto now=std::chrono::steady_clock::now();
+    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-last_report).count();
+    if (elapsed<1000) return;
+    const auto incoming=input_frames.load(),dropped=dropped_frames.load(),keys=keyframes.load();
+    const auto tick_before=GetTickCount64();
+    const auto epoch_us=std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto tick_after=GetTickCount64();
+    std::cerr << "RDP timing tick_ms=" << (tick_before+tick_after)/2 << " epoch_us=" << epoch_us
+      << " clock_span_ms=" << tick_after-tick_before
+      << " queue_limit=" << max_queued_frames << " single_frame=" << !legacy_video_queue
+      << " ms=" << elapsed << " input=" << incoming-last_input
+      << " sent=" << frame_id-last_sent << " ack=" << acknowledged-last_ack
+      << " dropped=" << dropped-last_dropped << " keyframes=" << keys-last_keys
+      << " peer_us=" << peer_us << " channel_us=" << channel_us
+      << " gfx_us=" << gfx_us << " send_us=" << send_us << '\n';
+    last_input=incoming;last_dropped=dropped;last_keys=keys;
+    last_sent=frame_id;last_ack=acknowledged;last_report=now;
+    peer_us=channel_us=gfx_us=send_us=0;
+  }
 
   Session(const Config &c, const Identity &i, const std::string &d, freerdp_peer *p)
     : config(c), identity(i), data_dir(d), peer(p) {}
@@ -96,7 +137,9 @@ struct Session {
 
   void Video(std::vector<NalPacket> packets) {
     if (packets.empty()) return;
+    if (diagnostics) { ++input_frames;if(packets.front().keyframe)++keyframes; }
     Frame frame;
+    frame.timestamp=static_cast<UINT32>(GetTickCount64());
     frame.width = packets.front().width; frame.height = packets.front().height;
     frame.keyframe = packets.front().keyframe;
     for (const auto &n : packets) {
@@ -109,7 +152,8 @@ struct Session {
     bool request = false;
     {
       std::lock_guard lock(mutex);
-      if (frames.size() >= 4 || queued_bytes+frame.bytes.size() > kMaxVideoBytes) {
+      if (frames.size() >= max_queued_frames || queued_bytes+frame.bytes.size() > kMaxVideoBytes) {
+        if (diagnostics) dropped_frames+=frames.size();
         frames.clear(); queued_bytes = 0; waiting_keyframe = true; request = true;
       }
       if (!waiting_keyframe || frame.keyframe) {
@@ -153,7 +197,16 @@ struct Session {
     std::deque<AudioPacket> samples;
     {
       std::lock_guard lock(mutex);
-      video.swap(frames); samples.swap(audio); queued_bytes=0; ResetEvent(wake);
+      if (legacy_video_queue) {
+        video.swap(frames);queued_bytes=0;
+      } else if (!frames.empty()) {
+        // Flush one compressed frame before returning to input/channel events.
+        queued_bytes-=frames.front().bytes.size();
+        video.push_back(std::move(frames.front()));frames.pop_front();
+      }
+      samples.swap(audio);
+      if (frames.empty()) ResetEvent(wake);
+      else SetEvent(wake);
     }
     for (auto &f : video) {
       if ((!surface || f.width != width || f.height != height) &&
@@ -166,7 +219,7 @@ struct Session {
       RDPGFX_SURFACE_COMMAND cmd{};
       cmd.surfaceId=1;cmd.codecId=RDPGFX_CODECID_AVC420;cmd.format=PIXEL_FORMAT_BGRX32;
       cmd.right=width;cmd.bottom=height;cmd.width=width;cmd.height=height;cmd.extra=&bitstream;
-      RDPGFX_START_FRAME_PDU start{static_cast<UINT32>(GetTickCount64()),++frame_id};
+      RDPGFX_START_FRAME_PDU start{f.timestamp,++frame_id};
       RDPGFX_END_FRAME_PDU end{frame_id};
       if (gfx->SurfaceFrameCommand(gfx,&cmd,&start,&end)) return false;
     }
@@ -359,8 +412,8 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
         auto gfx_event=s.gfx ? rdpgfx_server_get_event_handle(s.gfx) : nullptr;
         if (gfx_event) events[n++]=gfx_event;
         if (WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
-            !peer->CheckFileDescriptor(peer) ||
-            !WTSVirtualChannelManagerCheckFileDescriptorEx(s.vcm,FALSE)) break;
+            !s.Measure(s.peer_us,[&]{return peer->CheckFileDescriptor(peer);}) ||
+            !s.Measure(s.channel_us,[&]{return WTSVirtualChannelManagerCheckFileDescriptorEx(s.vcm,FALSE);})) break;
         if (s.active && WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc")) {
           const auto state=WTSVirtualChannelManagerGetDrdynvcState(s.vcm);
           if (state==DRDYNVC_STATE_NONE) {
@@ -372,7 +425,7 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
           }
         }
         if (gfx_event && WaitForSingleObject(gfx_event,0)==WAIT_OBJECT_0 &&
-            rdpgfx_server_handle_messages(s.gfx)!=CHANNEL_RC_OK) break;
+            s.Measure(s.gfx_us,[&]{return rdpgfx_server_handle_messages(s.gfx);})!=CHANNEL_RC_OK) break;
         if (s.active && s.caps && !s.media) {
           std::string error;
           s.reporter=std::make_unique<SessionReporter>(s.config.media_socket,s.identity,
@@ -386,7 +439,8 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
             [&](std::string reason){std::cerr << reason << '\n';s.failed=true;SetEvent(s.wake);});
           s.media->Start();
         }
-        if (s.caps && !s.SendMedia()) break;
+        if (s.caps && !s.Measure(s.send_us,[&]{return s.SendMedia();})) break;
+        s.Report();
         if (!s.caps && s.graphics_started &&
             std::chrono::steady_clock::now()-*s.graphics_started>std::chrono::seconds(15)) {
           std::cerr << "RDP H.264 negotiation timed out\n";break;
