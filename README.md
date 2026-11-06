@@ -22,9 +22,9 @@ FreeRDP client example (the password is prompted):
 xfreerdp3 /v:DEVICE:3389 /u:onekvm /sec:tls /gfx:AVC420 /cert:tofu
 ```
 
-The server uses TLS authentication through RDP Client Info. NLA/CredSSP is not
-advertised. Clients requiring NLA must allow TLS to connect. For Windows `.rdp`
-files this is `enablecredsspsupport:i:0`.
+The server supports NLA/CredSSP with the configured RDP username and password.
+Windows Remote Desktop can connect with its default security settings. Explicit
+TLS clients can also authenticate through RDP Client Info.
 
 Core must include the PCM/AAC/Opus extension media interface documented in
 `onekvm-core/docs/protocol-audio-v1.md`. H.264 is taken from the active OneKVM

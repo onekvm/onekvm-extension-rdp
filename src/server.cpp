@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "auth.hpp"
 #include "admin_hid.hpp"
 #include "input.hpp"
 #include <freerdp/peer.h>
@@ -200,6 +201,18 @@ BOOL CheckCredentials(freerdp_peer *peer) {
   if (!s.authenticated) std::cerr << "RDP authentication rejected\n";
   return s.authenticated;
 }
+SECURITY_STATUS NtlmHash(void *client,const SEC_WINNT_AUTH_IDENTITY *identity,
+                         const SecBuffer *,const BYTE *,const BYTE *,const SecBuffer *,BYTE *hash) {
+  auto &s=Get(static_cast<freerdp_peer *>(client)->context);
+  return NtlmPasswordHash(s.config.username,s.config.password,identity,hash);
+}
+BOOL Logon(freerdp_peer *peer,const SEC_WINNT_AUTH_IDENTITY *,BOOL automatic) {
+  // NLA credentials are available before Client Info, which may omit its password.
+  if (!automatic) return TRUE;
+  if (!CheckCredentials(peer)) return FALSE;
+  std::cerr << "RDP NLA authentication succeeded\n";
+  return TRUE;
+}
 UINT Caps(RdpgfxServerContext *gfx,const RDPGFX_CAPS_ADVERTISE_PDU *pdu) {
   auto &s=*static_cast<Session *>(gfx->custom);
   const RDPGFX_CAPSET *selected=nullptr;
@@ -283,7 +296,7 @@ BOOL Activate(freerdp_peer *peer) {
 }
 BOOL PostConnect(freerdp_peer *peer) {
   auto &s=Get(peer->context);
-  if (!CheckCredentials(peer)) return FALSE;
+  if (!s.authenticated && !CheckCredentials(peer)) return FALSE;
   s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
   s.gfx=rdpgfx_server_context_new(s.vcm);
   if (!s.gfx) return FALSE;
@@ -317,7 +330,7 @@ bool Configure(Session &s) {
   // Settings take ownership of the certificate and key.
   if (!freerdp_settings_set_pointer_len(settings,FreeRDP_RdpServerCertificate,cert,1) ||
       !freerdp_settings_set_pointer_len(settings,FreeRDP_RdpServerRsaKey,key,1)) return false;
-  return boolean(FreeRDP_NlaSecurity,FALSE) && boolean(FreeRDP_RdpSecurity,FALSE) &&
+  return boolean(FreeRDP_NlaSecurity,TRUE) && boolean(FreeRDP_RdpSecurity,FALSE) &&
     boolean(FreeRDP_TlsSecurity,TRUE) && boolean(FreeRDP_SupportGraphicsPipeline,TRUE) &&
     boolean(FreeRDP_GfxH264,TRUE) && boolean(FreeRDP_GfxAVC444,FALSE) &&
     boolean(FreeRDP_GfxAVC444v2,FALSE) && boolean(FreeRDP_RemoteFxCodec,FALSE) &&
@@ -330,6 +343,7 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
   peer->ContextSize=sizeof(Context);peer->ContextExtra=&s;peer->ContextNew=NewContext;
   if (!freerdp_peer_context_new(peer)) return;
   if (Configure(s)) {
+    peer->SspiNtlmHashCallback=NtlmHash;peer->Logon=Logon;
     peer->PostConnect=PostConnect;peer->Activate=Activate;
     auto *input=peer->context->input;
     input->KeyboardEvent=Key;input->MouseEvent=Mouse;input->SynchronizeEvent=Sync;

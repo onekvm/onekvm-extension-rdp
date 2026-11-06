@@ -17,8 +17,8 @@ FreeRDP 客户端示例（交互输入密码）：
 xfreerdp3 /v:设备地址:3389 /u:onekvm /sec:tls /gfx:AVC420 /cert:tofu
 ```
 
-服务使用 TLS 登录，不支持 NLA/CredSSP。要求 NLA 的客户端需允许 TLS；
-Windows 的 `.rdp` 文件可设置 `enablecredsspsupport:i:0`。
+服务支持 NLA/CredSSP，可用 Windows 自带远程桌面的默认安全设置连接。
+登录时使用插件中设置的 RDP 用户名和密码。
 
 Core 需包含 `onekvm-core/docs/protocol-audio-v1.md` 所述的 PCM/AAC/Opus
 媒体接口。构建和许可说明见 [README.md](README.md)。

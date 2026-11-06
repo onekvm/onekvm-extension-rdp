@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 pkg_check_modules(RDP REQUIRED IMPORTED_TARGET freerdp3 freerdp-server3 winpr3)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c)
-add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp
+add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp src/auth.cpp
   src/protocol_ipc.cpp src/admin_hid.cpp src/input.cpp src/tls.cpp)
 target_compile_options(onekvm-protocol-rdp PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(onekvm-protocol-rdp PRIVATE PkgConfig::RDP PkgConfig::JSON
@@ -24,9 +24,9 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/manifest.json LICENSE NOTICE DESTINATI
 option(ONEKVM_BUILD_TESTS "Build protocol tests" OFF)
 if(ONEKVM_BUILD_TESTS)
   enable_testing()
-  add_executable(rdp-tests tests/protocol_test.cpp src/config.cpp src/input.cpp)
+  add_executable(rdp-tests tests/protocol_test.cpp src/config.cpp src/input.cpp src/auth.cpp)
   target_include_directories(rdp-tests PRIVATE src)
-  target_link_libraries(rdp-tests PRIVATE PkgConfig::JSON PkgConfig::RDP)
+  target_link_libraries(rdp-tests PRIVATE PkgConfig::JSON PkgConfig::RDP OpenSSL::Crypto)
   target_compile_options(rdp-tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
   add_test(NAME rdp-tests COMMAND rdp-tests)
 endif()

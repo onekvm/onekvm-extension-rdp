@@ -1,12 +1,31 @@
 #include "config.hpp"
 #include "input.hpp"
+#include "auth.hpp"
 #include <freerdp/input.h>
+#include <array>
+#include <cstring>
 #include <cassert>
 #include <fstream>
 #include <filesystem>
 #include <unistd.h>
 using namespace onekvm::rdp;
 int main() {
+  WCHAR user[]={'U','s','e','r'};
+  WCHAR domain[]={'D','o','m','a','i','n'};
+  SEC_WINNT_AUTH_IDENTITY identity{};
+  identity.Flags=SEC_WINNT_AUTH_IDENTITY_UNICODE;
+  identity.User=user;identity.UserLength=4;
+  identity.Domain=domain;identity.DomainLength=6;
+  std::array<BYTE,16> hash{};
+  const std::array<BYTE,16> expected={0x0c,0x86,0x8a,0x40,0x3b,0xfd,0x7a,0x93,
+                                     0xa3,0x00,0x1e,0xf2,0x2e,0xf0,0x2e,0x3f};
+  assert(NtlmPasswordHash("User","Password",&identity,hash.data())==SEC_E_OK);
+  assert(hash==expected);
+  assert(NtlmPasswordHash("Other","Password",&identity,hash.data())==SEC_E_LOGON_DENIED);
+  assert(NtlmPasswordHash("User","",&identity,hash.data())==SEC_E_LOGON_DENIED);
+  assert(NtlmPasswordHash("User","Password",nullptr,hash.data())==SEC_E_INVALID_TOKEN);
+  identity.Flags=SEC_WINNT_AUTH_IDENTITY_ANSI;
+  assert(NtlmPasswordHash("User","Password",&identity,hash.data())==SEC_E_INVALID_TOKEN);
   Keyboard k;
   assert(k.Update(0,0x1e));assert(!k.Update(0,0x1e));assert(k.Keys()==std::vector<std::uint8_t>{4});
   assert(k.Update(0,0x2a));assert(k.Modifiers()==2);
