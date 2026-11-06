@@ -75,6 +75,27 @@ for transport latency analysis. The encoded-frame callback to client decode
 boundary excludes HDMI capture, input forwarding and physical presentation;
 it cannot establish full keyboard-to-screen latency.
 
+## TLS writes
+
+Batch complete transport PDUs during each virtual-channel flush, up to 64 KiB
+per TLS write. FreeRDP splits dynamic-channel graphics into small channel PDUs;
+encrypting each fragment separately adds TLS record and socket overhead on
+small CPUs. Concatenating complete PDUs preserves TPKT lengths, dynamic-channel
+fragmentation, channel order and the client's negotiated capabilities. Flush
+the remainder before returning to the event loop; no timer or cross-iteration
+delay is added. Outside a channel flush, writes pass through immediately.
+
+Serialize all callback writes, retain the stock writer's stream ownership
+contract, and propagate a write failure through the rest of the batch and
+session. Restore the original callbacks before destroying the peer context.
+The extra pending buffer is bounded at 64 KiB per session. The stock TLS layer,
+authentication and cipher negotiation remain in use.
+
+`ONEKVM_RDP_LEGACY_TLS_WRITES=1` disables batching for controlled comparisons.
+Verify real large 1080p IDRs on the target CPU, fast and slow decoders, valid
+images, FPS, latency and resource usage. A small simulated frame cannot expose
+the resynchronization loop caused by an expensive large-frame flush.
+
 ## Input dispatch
 
 FreeRDP input callbacks enqueue HID reports without waiting for the admin HTTP

@@ -4,6 +4,7 @@
 #include "input.hpp"
 #include "input_dispatch.hpp"
 #include "frame_window.hpp"
+#include "transport_batch.hpp"
 #include <freerdp/peer.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/channels/channels.h>
@@ -12,6 +13,7 @@
 #include <freerdp/settings.h>
 #include <freerdp/input.h>
 #include <freerdp/update.h>
+#include <freerdp/transport_io.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
@@ -64,6 +66,8 @@ struct Session {
   RdpsndServerContext *sound = nullptr;
   std::unique_ptr<AdminHID> hid;
   std::unique_ptr<InputDispatcher> input;
+  std::unique_ptr<TransportBatch> transport_batch;
+  std::optional<rdpTransportIo> original_io;
   std::unique_ptr<MediaSubscription> media;
   std::unique_ptr<SessionReporter> reporter;
   Keyboard keyboard;
@@ -88,6 +92,7 @@ struct Session {
   const bool legacy_input = std::getenv("ONEKVM_RDP_LEGACY_INPUT") != nullptr;
   const bool legacy_frame_flow = std::getenv("ONEKVM_RDP_LEGACY_FRAME_FLOW") != nullptr;
   const bool legacy_video_queue = std::getenv("ONEKVM_RDP_LEGACY_VIDEO_QUEUE") != nullptr;
+  const bool legacy_tls_writes = std::getenv("ONEKVM_RDP_LEGACY_TLS_WRITES") != nullptr;
   const std::size_t max_queued_frames = legacy_video_queue ? 4 : 16;
   std::atomic<std::uint64_t> input_frames{0}, dropped_frames{0}, keyframes{0};
   std::uint64_t peer_us=0, channel_us=0, gfx_us=0, send_us=0;
@@ -117,6 +122,7 @@ struct Session {
       << " clock_span_ms=" << tick_after-tick_before
       << " queue_limit=" << max_queued_frames << " single_frame=" << !legacy_video_queue
       << " async_input=" << !legacy_input
+      << " tls_batch=" << !legacy_tls_writes
       << " frame_flow=" << !legacy_frame_flow << " in_flight=" << frame_window.InFlight()
       << " ack_suspended=" << frame_window.Suspended()
       << " ms=" << elapsed << " input=" << incoming-last_input
@@ -131,6 +137,12 @@ struct Session {
 
   Session(const Config &c, const Identity &i, const std::string &d, freerdp_peer *p)
     : config(c), identity(i), data_dir(d), peer(p) {}
+  bool FlushChannels(BOOL auto_open) {
+    if (transport_batch) transport_batch->Begin();
+    const auto result=WTSVirtualChannelManagerCheckFileDescriptorEx(vcm,auto_open);
+    const bool flushed=!transport_batch || transport_batch->End();
+    return result && flushed;
+  }
   ~Session() {
     if (media) media->Stop();
     // Join the HID worker before neutral reports; a late queued press must
@@ -147,6 +159,7 @@ struct Session {
     if (gfx) rdpgfx_server_context_free(gfx);
     if (vcm) WTSCloseServer(vcm);
     if (wake) CloseHandle(wake);
+    if (original_io) (void)freerdp_set_io_callbacks(peer->context,&*original_io);
     if (authenticated) std::cerr << "RDP session closed: H.264 frames=" << frame_id
                                 << ", acknowledged=" << acknowledged << '\n';
   }
@@ -402,6 +415,19 @@ BOOL PostConnect(freerdp_peer *peer) {
   if (!s.authenticated && !CheckCredentials(peer)) return FALSE;
   // Credential prompts can outlast graphics negotiation's timeout.
   s.graphics_started=std::chrono::steady_clock::now();
+  if (!s.legacy_tls_writes) {
+    auto callbacks=*freerdp_get_io_callbacks(peer->context);
+    const auto writer=callbacks.WritePdu;
+    auto *transport=freerdp_get_transport(peer->context);
+    if (!writer || !transport) return FALSE;
+    s.original_io=callbacks;
+    s.transport_batch=std::make_unique<TransportBatch>(
+      [transport,writer](wStream *stream) { return writer(transport,stream); });
+    callbacks.WritePdu=[](rdpTransport *transport,wStream *stream) {
+      return Get(transport_get_context(transport)).transport_batch->Write(stream);
+    };
+    if (!freerdp_set_io_callbacks(peer->context,&callbacks)) return FALSE;
+  }
   s.hid=std::make_unique<AdminHID>(s.config.admin_socket,s.identity);
   s.input=std::make_unique<InputDispatcher>(
     [&s](const HIDReport &report,std::string &error) {
@@ -484,11 +510,11 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
         if (gfx_event) events[n++]=gfx_event;
         if (WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
             !s.Measure(s.peer_us,[&]{return peer->CheckFileDescriptor(peer);}) ||
-            !s.Measure(s.channel_us,[&]{return WTSVirtualChannelManagerCheckFileDescriptorEx(s.vcm,FALSE);})) break;
+            !s.Measure(s.channel_us,[&]{return s.FlushChannels(FALSE);})) break;
         if (s.active && WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc")) {
           const auto state=WTSVirtualChannelManagerGetDrdynvcState(s.vcm);
           if (state==DRDYNVC_STATE_NONE) {
-            if (!WTSVirtualChannelManagerCheckFileDescriptor(s.vcm)) break;
+            if (!s.FlushChannels(TRUE)) break;
           } else if (state==DRDYNVC_STATE_READY && !s.opened) {
             s.opened=s.gfx->Open(s.gfx);
             if (!s.opened) break;
