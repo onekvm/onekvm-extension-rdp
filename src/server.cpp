@@ -3,6 +3,7 @@
 #include "admin_hid.hpp"
 #include "input.hpp"
 #include "input_dispatch.hpp"
+#include "frame_window.hpp"
 #include <freerdp/peer.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/channels/channels.h>
@@ -70,9 +71,11 @@ struct Session {
   std::uint16_t pointer_x = 0, pointer_y = 0;
   bool pointer_used = false;
   UINT32 frame_id = 0, acknowledged = 0;
+  FrameWindow frame_window;
   bool authenticated = false, active = false, opened = false, caps = false, surface = false;
   std::atomic<bool> audio_ready{false};
   bool waiting_keyframe = true;
+  bool video_backpressured = false, deferred_keyframe = false;
   std::atomic<bool> failed{false};
   std::mutex mutex;
   std::deque<Frame> frames;
@@ -83,6 +86,7 @@ struct Session {
   std::optional<std::chrono::steady_clock::time_point> graphics_started;
   const bool diagnostics = std::getenv("ONEKVM_RDP_DIAGNOSTICS") != nullptr;
   const bool legacy_input = std::getenv("ONEKVM_RDP_LEGACY_INPUT") != nullptr;
+  const bool legacy_frame_flow = std::getenv("ONEKVM_RDP_LEGACY_FRAME_FLOW") != nullptr;
   const bool legacy_video_queue = std::getenv("ONEKVM_RDP_LEGACY_VIDEO_QUEUE") != nullptr;
   const std::size_t max_queued_frames = legacy_video_queue ? 4 : 16;
   std::atomic<std::uint64_t> input_frames{0}, dropped_frames{0}, keyframes{0};
@@ -113,6 +117,8 @@ struct Session {
       << " clock_span_ms=" << tick_after-tick_before
       << " queue_limit=" << max_queued_frames << " single_frame=" << !legacy_video_queue
       << " async_input=" << !legacy_input
+      << " frame_flow=" << !legacy_frame_flow << " in_flight=" << frame_window.InFlight()
+      << " ack_suspended=" << frame_window.Suspended()
       << " ms=" << elapsed << " input=" << incoming-last_input
       << " sent=" << frame_id-last_sent << " ack=" << acknowledged-last_ack
       << " dropped=" << dropped-last_dropped << " keyframes=" << keys-last_keys
@@ -148,6 +154,13 @@ struct Session {
   void Video(std::vector<NalPacket> packets) {
     if (packets.empty()) return;
     if (diagnostics) { ++input_frames;if(packets.front().keyframe)++keyframes; }
+    {
+      std::lock_guard lock(mutex);
+      if (deferred_keyframe) {
+        if (diagnostics) ++dropped_frames;
+        return;
+      }
+    }
     Frame frame;
     frame.timestamp=static_cast<UINT32>(GetTickCount64());
     frame.width = packets.front().width; frame.height = packets.front().height;
@@ -164,9 +177,11 @@ struct Session {
       std::lock_guard lock(mutex);
       if (frames.size() >= max_queued_frames || queued_bytes+frame.bytes.size() > kMaxVideoBytes) {
         if (diagnostics) dropped_frames+=frames.size();
-        frames.clear(); queued_bytes = 0; waiting_keyframe = true; request = true;
+        frames.clear(); queued_bytes = 0; waiting_keyframe = true;
+        deferred_keyframe=video_backpressured;
+        request=!deferred_keyframe;
       }
-      if (!waiting_keyframe || frame.keyframe) {
+      if (!deferred_keyframe && (!waiting_keyframe || frame.keyframe)) {
         waiting_keyframe = false; queued_bytes += frame.bytes.size();
         frames.push_back(std::move(frame)); SetEvent(wake);
       }
@@ -198,26 +213,38 @@ struct Session {
     return true;
   }
   bool SendMedia() {
+    const bool frame_blocked=!legacy_frame_flow && !frame_window.CanSend();
     if (peer->IsWriteBlocked(peer)) {
       std::lock_guard lock(mutex);
+      video_backpressured=!legacy_frame_flow;
       ResetEvent(wake);
       return true;
     }
+    bool request_keyframe=false;
     std::deque<Frame> video;
     std::deque<AudioPacket> samples;
     {
       std::lock_guard lock(mutex);
-      if (legacy_video_queue) {
-        video.swap(frames);queued_bytes=0;
-      } else if (!frames.empty()) {
-        // Flush one compressed frame before returning to input/channel events.
-        queued_bytes-=frames.front().bytes.size();
-        video.push_back(std::move(frames.front()));frames.pop_front();
+      video_backpressured=frame_blocked;
+      if (!frame_blocked) {
+        if (deferred_keyframe) {
+          deferred_keyframe=false;request_keyframe=true;
+        }
+        if (legacy_video_queue) {
+          video.swap(frames);queued_bytes=0;
+        } else if (!frames.empty()) {
+          // Flush one compressed frame before returning to input/channel events.
+          queued_bytes-=frames.front().bytes.size();
+          video.push_back(std::move(frames.front()));frames.pop_front();
+        }
       }
       samples.swap(audio);
-      if (frames.empty()) ResetEvent(wake);
+      if (frame_blocked || frames.empty()) ResetEvent(wake);
       else SetEvent(wake);
     }
+    // Defer resynchronization until the peer has room; repeatedly requesting
+    // IDRs while its decode queue is full only increases the pending work.
+    if (request_keyframe && media) media->RequestKeyFrame();
     for (auto &f : video) {
       if ((!surface || f.width != width || f.height != height) &&
           !SetupSurface(f.width,f.height)) return false;
@@ -232,6 +259,7 @@ struct Session {
       RDPGFX_START_FRAME_PDU start{f.timestamp,++frame_id};
       RDPGFX_END_FRAME_PDU end{frame_id};
       if (gfx->SurfaceFrameCommand(gfx,&cmd,&start,&end)) return false;
+      frame_window.Sent(frame_id);
     }
     if (sound && audio_ready) {
       for (auto &packet : samples) {
@@ -300,7 +328,10 @@ UINT Caps(RdpgfxServerContext *gfx,const RDPGFX_CAPS_ADVERTISE_PDU *pdu) {
   return rc;
 }
 UINT Ack(RdpgfxServerContext *gfx,const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack) {
-  static_cast<Session *>(gfx->custom)->acknowledged=ack->frameId;
+  auto &s=*static_cast<Session *>(gfx->custom);
+  s.acknowledged=ack->frameId;
+  s.frame_window.Acknowledge(ack->frameId,ack->queueDepth==SUSPEND_FRAME_ACKNOWLEDGEMENT);
+  SetEvent(s.wake);
   return CHANNEL_RC_OK;
 }
 void SoundReady(RdpsndServerContext *sound) {
@@ -361,6 +392,7 @@ BOOL Activate(freerdp_peer *peer) {
   if (!s.authenticated || !freerdp_settings_get_bool(peer->context->settings,FreeRDP_SupportGraphicsPipeline))
     return FALSE;
   s.active=true;
+  s.frame_window.SetLimit(freerdp_settings_get_uint32(peer->context->settings,FreeRDP_FrameAcknowledge));
   std::cerr << "RDP activated; graphics channel joined="
             << WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc") << '\n';
   return TRUE;

@@ -52,6 +52,23 @@ normal bounded burst queue and single-frame dispatch. Neither variable changes
 Core's encoder settings. Do not use diagnostic or legacy overrides as permanent
 device configuration.
 
+Bound submitted but unacknowledged graphics frames as well as the pending
+encoded queue: a writable TCP socket does not prove that the client can decode
+at the source rate. Count frame IDs (including batched ACK progress), using a
+window of at least eight frames and the negotiated acknowledgement allowance,
+up to 64. Respect `SUSPEND_FRAME_ACKNOWLEDGEMENT` and resume accounting when the
+client resumes ordinary acknowledgements. Stale/future IDs do not advance the
+window, and unsigned ID distances handle wraparound.
+
+While the window is full, continue reading input, channels and ACKs and sending
+available audio. Wait for ACK progress without a busy wake event or disconnect
+deadline, so an inactive client can resume. If pending H.264 overflows during
+backpressure, defer the fresh-IDR request until transmission has room; discard
+the invalid reference chain without repeatedly asking for IDRs while blocked.
+`ONEKVM_RDP_LEGACY_FRAME_FLOW=1` disables this window for controlled comparisons.
+Validate slow decoding, batched and suspended ACKs, pause/resume, reference-chain
+recovery and fast-client throughput before deploying a flow-control change.
+
 WinPR GetTickCount64 uses CLOCK_MONOTONIC_RAW, which differs from /proc/uptime.
 Use paired WinPR/realtime samples and independently calibrated machine clocks
 for transport latency analysis. The encoded-frame callback to client decode

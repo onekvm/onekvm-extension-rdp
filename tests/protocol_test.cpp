@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "input.hpp"
 #include "auth.hpp"
+#include "frame_window.hpp"
 #include <freerdp/input.h>
 #include <array>
 #include <cstring>
@@ -10,6 +11,23 @@
 #include <unistd.h>
 using namespace onekvm::rdp;
 int main() {
+  FrameWindow window;
+  for (unsigned frame=1;frame<=8;++frame) {
+    assert(window.CanSend());window.Sent(frame);
+  }
+  assert(!window.CanSend());
+  window.Acknowledge(4,false);assert(window.CanSend() && window.InFlight()==4);
+  window.Acknowledge(2,false);assert(window.InFlight()==4);
+  window.Acknowledge(99,false);assert(window.InFlight()==4);
+  window.Acknowledge(8,true);window.Sent(100);assert(window.CanSend());
+  window.Acknowledge(100,false);window.Sent(108);assert(!window.CanSend());
+  window.SetLimit(32);assert(window.CanSend());
+  window.Sent(132);assert(!window.CanSend());
+  window.Acknowledge(132,false);assert(window.CanSend());
+  FrameWindow wrap(0xfffffffcU);
+  wrap.Sent(4);assert(!wrap.CanSend() && wrap.InFlight()==8);
+  wrap.Acknowledge(0,false);assert(wrap.CanSend() && wrap.InFlight()==4);
+  wrap.Acknowledge(0xffffffffU,false);assert(wrap.InFlight()==4);
   WCHAR user[]={'U','s','e','r'};
   WCHAR domain[]={'D','o','m','a','i','n'};
   SEC_WINNT_AUTH_IDENTITY identity{};
