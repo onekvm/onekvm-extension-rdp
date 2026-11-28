@@ -1,0 +1,21 @@
+From: OneKVM contributors <dev@onekvm.org>
+Subject: [PATCH] cmake: omit build path flags from build metadata
+
+The exported FreeRDP and WinPR build information embeds the compiler
+flags as a string. Exclude the build host's sysroot and prefix-map
+arguments from that string. They still apply when compiling the code.
+
+Upstream-Status: Pending
+
+--- a/cmake/CFlagsToVar.cmake
++++ b/cmake/CFlagsToVar.cmake
+@@ -6,6 +6,9 @@
+
+   string(APPEND C_FLAGS " ${CMAKE_C_FLAGS_${UCFG}}")
+
++  string(REGEX REPLACE " --sysroot=[^ ]+" "" C_FLAGS "${C_FLAGS}")
++  string(REGEX REPLACE " -f(file|debug|macro)-prefix-map=([^ ]|<src dir>|<build dir>)+" "" C_FLAGS "${C_FLAGS}")
++
+   string(REPLACE "\$" "\\\$" C_FLAGS "${C_FLAGS}")
+   string(REPLACE "\"" "\\\"" C_FLAGS "${C_FLAGS}")
+   set(${NAME} ${C_FLAGS} PARENT_SCOPE)

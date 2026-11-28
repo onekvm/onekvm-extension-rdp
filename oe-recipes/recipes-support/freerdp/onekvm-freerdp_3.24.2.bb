@@ -2,7 +2,8 @@ SUMMARY = "FreeRDP server libraries for OneKVM RDP"
 HOMEPAGE = "https://www.freerdp.com"
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=3b83ef96387f14655fc854ddc3c6bd57"
-SRC_URI = "git://github.com/FreeRDP/FreeRDP.git;protocol=https;nobranch=1;destsuffix=FreeRDP-${PV}"
+SRC_URI = "git://github.com/FreeRDP/FreeRDP.git;protocol=https;nobranch=1;destsuffix=FreeRDP-${PV} \
+           file://0001-cmake-omit-build-path-flags-from-build-metadata.patch"
 SRCREV = "3028b706908f81767d9b9c744a90778c28f57d61"
 S = "${UNPACKDIR}/FreeRDP-${PV}"
 inherit cmake pkgconfig
