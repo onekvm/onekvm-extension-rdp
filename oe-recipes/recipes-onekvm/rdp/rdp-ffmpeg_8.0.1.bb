@@ -64,6 +64,10 @@ do_configure() {
     ${S}/configure ${EXTRA_OECONF}
 }
 
+do_configure:append:x86-64() {
+    sed -i -e "s,^X86ASMFLAGS=.*,& --debug-prefix-map=${S}=${TARGET_DBGSRC_DIR} --debug-prefix-map=${B}=${TARGET_DBGSRC_DIR},g" ${B}/ffbuild/config.mak
+}
+
 # Keep build host paths out of the objects.
 do_compile:prepend() {
     sed -i -e "s,${WORKDIR},,g" ${B}/config.h
