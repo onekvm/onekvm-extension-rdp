@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 pkg_check_modules(RDP REQUIRED IMPORTED_TARGET freerdp3 freerdp-server3 winpr3)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c)
-add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp src/auth.cpp
+add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp src/auth.cpp src/camera.cpp
   src/protocol_ipc.cpp src/admin_hid.cpp src/input.cpp src/input_dispatch.cpp src/tls.cpp
   src/transport_batch.cpp)
 target_compile_options(onekvm-protocol-rdp PRIVATE -Wall -Wextra -Wpedantic)
@@ -40,4 +40,9 @@ if(ONEKVM_BUILD_TESTS)
   target_link_libraries(rdp-transport-tests PRIVATE PkgConfig::RDP Threads::Threads)
   target_compile_options(rdp-transport-tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
   add_test(NAME rdp-transport-tests COMMAND rdp-transport-tests)
+  add_executable(rdp-camera-tests tests/camera_bridge_test.cpp src/camera.cpp src/protocol_ipc.cpp)
+  target_include_directories(rdp-camera-tests PRIVATE src)
+  target_link_libraries(rdp-camera-tests PRIVATE PkgConfig::RDP PkgConfig::JSON Threads::Threads)
+  target_compile_options(rdp-camera-tests PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
+  add_test(NAME rdp-camera-tests COMMAND rdp-camera-tests)
 endif()

@@ -26,7 +26,8 @@
       "columns": 1,
       "settings": [
         "codec",
-        "audio_enabled"
+        "audio_enabled",
+        "camera_enabled"
       ]
     },
     {

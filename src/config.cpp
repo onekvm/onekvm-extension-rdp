@@ -69,13 +69,14 @@ bool LoadConfig(const std::string &path, Config &c, std::string &error) {
   };
   if (valid) {
     static const std::set<std::string> allowed = {"service_enabled", "listen_address", "port",
-      "username", "password", "audio_enabled", "codec"};
+      "username", "password", "audio_enabled", "camera_enabled", "codec"};
     json_object_object_foreach(root, key, value) {
       (void)value; if (!allowed.contains(key)) valid = false;
     }
     std::string codec = "h264";
     valid = valid && boolean("service_enabled", c.service_enabled) &&
-      boolean("audio_enabled", c.audio_enabled) && string("listen_address", c.listen_address) &&
+      boolean("audio_enabled", c.audio_enabled) && boolean("camera_enabled", c.camera_enabled) &&
+      string("listen_address", c.listen_address) &&
       string("username", c.username) && string("password", c.password) && string("codec", codec) &&
       codec == "h264" && integer("port", c.port);
   }

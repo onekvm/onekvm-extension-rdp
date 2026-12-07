@@ -9,6 +9,7 @@ struct Config {
   std::string username = "onekvm";
   std::string password;
   bool audio_enabled = true;
+  bool camera_enabled = false;
   VideoProfile video{.fps = 0};
   std::string media_socket = "/run/onekvm/extension-media.sock";
   std::string admin_socket = "/run/onekvm/extension-control.sock";

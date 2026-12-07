@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "auth.hpp"
 #include "admin_hid.hpp"
+#include "camera.hpp"
 #include "input.hpp"
 #include "input_dispatch.hpp"
 #include "frame_window.hpp"
@@ -76,6 +77,7 @@ struct Session {
   std::unique_ptr<TransportBatch> transport_batch;
   std::optional<rdpTransportIo> original_io;
   std::unique_ptr<MediaSubscription> media;
+  std::unique_ptr<CameraBridge> camera;
   std::unique_ptr<SessionReporter> reporter;
   Keyboard keyboard;
   std::uint16_t buttons = 0, width = 0, height = 0;
@@ -152,6 +154,7 @@ struct Session {
   }
   ~Session() {
     if (media) media->Stop();
+    camera.reset();
     // Join the HID worker before neutral reports; a late queued press must
     // never arrive after disconnect releases the keyboard and mouse.
     input.reset();
@@ -527,12 +530,13 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
     if (peer->Initialize(peer)) {
       while (!stop && !shutdown && !s.failed) {
         HANDLE events[64]{};
-        DWORD n=peer->GetEventHandles(peer,events,60);
+        DWORD n=peer->GetEventHandles(peer,events,59);
         if (!n) break;
         events[n++]=s.wake;events[n++]=WTSVirtualChannelManagerGetEventHandle(s.vcm);
         auto gfx_event=s.gfx ? rdpgfx_server_get_event_handle(s.gfx) : nullptr;
         if (gfx_event) events[n++]=gfx_event;
-        if (WaitForMultipleObjects(n,events,FALSE,200)==WAIT_FAILED ||
+        if (s.camera) n+=s.camera->EventHandles(events+n);
+        if (WaitForMultipleObjects(n,events,FALSE,s.camera ? s.camera->WaitMilliseconds() : 200)==WAIT_FAILED ||
             !s.Measure(s.peer_us,[&]{return peer->CheckFileDescriptor(peer);}) ||
             !s.Measure(s.channel_us,[&]{return s.FlushChannels(FALSE);})) break;
         if (s.active && WTSVirtualChannelManagerIsChannelJoined(s.vcm,"drdynvc")) {
@@ -543,8 +547,12 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
             s.opened=s.gfx->Open(s.gfx);
             if (!s.opened) break;
             std::cerr << "RDP graphics channel opened\n";
+            if (s.config.camera_enabled)
+              s.camera=std::make_unique<CameraBridge>(s.vcm, s.config.media_socket, s.identity,
+                                                     peer->hostname, s.config.username);
           }
         }
+        if (s.camera) s.camera->Poll();
         if (gfx_event && WaitForSingleObject(gfx_event,0)==WAIT_OBJECT_0 &&
             s.Measure(s.gfx_us,[&]{return rdpgfx_server_handle_messages(s.gfx);})!=CHANNEL_RC_OK) break;
         if (s.active && s.caps && !s.media) {
@@ -570,6 +578,7 @@ void RunPeer(Session &s,const volatile std::sig_atomic_t &stop,const std::atomic
     }
   }
   if (s.media) s.media->Stop();
+  s.camera.reset();
   peer->Disconnect(peer);
   // Session resources are released before its FreeRDP context below.
 }

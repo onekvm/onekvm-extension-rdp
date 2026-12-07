@@ -28,6 +28,7 @@
   "capabilities": [
     "video.encoded",
     "audio.encoded",
+    "camera.h264",
     "hid"
   ],
   "services": [
@@ -150,6 +151,16 @@
           "zh-TW": "音訊播放"
         },
         "default": true
+      },
+      "camera_enabled": {
+        "type": "boolean",
+        "title": "Camera redirection",
+        "i18n": {
+          "default": "Camera redirection",
+          "zh": "摄像头重定向",
+          "zh-TW": "攝影機重新導向"
+        },
+        "default": false
       }
     }
   },
