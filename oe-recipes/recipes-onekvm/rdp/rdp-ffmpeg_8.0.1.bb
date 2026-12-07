@@ -8,8 +8,6 @@ SRC_URI = "https://www.ffmpeg.org/releases/ffmpeg-${PV}.tar.xz"
 SRC_URI[sha256sum] = "05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41"
 S = "${UNPACKDIR}/ffmpeg-${PV}"
 
-DEPENDS:append:x86-64 = " nasm-native"
-
 def rdp_ffmpeg_cpu(d):
     for arg in (d.getVar('TUNE_CCARGS') or '').split():
         if arg.startswith('-mcpu='):
@@ -54,6 +52,7 @@ EXTRA_OECONF = " \
 # Static only: OE's global --disable-static would leave nothing to build.
 DISABLE_STATIC = ""
 EXTRA_OECONF:append:x86 = " --disable-asm"
+EXTRA_OECONF:append:x86-64 = " --disable-x86asm"
 EXTRA_OECONF:append:armv7a = "${@bb.utils.contains('TUNE_FEATURES','neon','',' --disable-neon',d)}"
 EXTRA_OECONF:append:armv7ve = "${@bb.utils.contains('TUNE_FEATURES','neon','',' --disable-neon',d)}"
 EXTRA_OEMAKE = "V=1"
@@ -62,10 +61,6 @@ do_configure() {
     export TMPDIR="${B}/tmp"
     mkdir -p ${B}/tmp
     ${S}/configure ${EXTRA_OECONF}
-}
-
-do_configure:append:x86-64() {
-    sed -i -e "s,^X86ASMFLAGS=.*,& --debug-prefix-map=${S}=${TARGET_DBGSRC_DIR} --debug-prefix-map=${B}=${TARGET_DBGSRC_DIR},g" ${B}/ffbuild/config.mak
 }
 
 # Keep build host paths out of the objects.
