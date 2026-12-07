@@ -24,4 +24,8 @@ EXTRA_OECMAKE = " \
     -DBUILD_TESTING=OFF -DWITH_CCACHE=OFF -DWITH_BINARY_VERSIONING=ON \
     -DPKG_CONFIG_RELOCATABLE=OFF \
 "
-FILES:${PN} += "${datadir}/FreeRDP* ${datadir}/WinPR*"
+do_install:append() {
+    install -Dm0644 ${S}/LICENSE ${D}${datadir}/licenses/${BPN}/LICENSE
+}
+
+FILES:${PN} += "${datadir}/FreeRDP* ${datadir}/WinPR* ${datadir}/licenses/${BPN}"
