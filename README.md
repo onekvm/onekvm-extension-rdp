@@ -1,7 +1,7 @@
 # OneKVM RDP
 
 RDP server extension using FreeRDP 3.24.2. A client can view OneKVM's H.264 video
-and control the attached computer with its keyboard and mouse. AAC audio is
+and control the attached computer with its keyboard and mouse. PCM audio is
 available when the selected audio input is active. One client may connect at
 a time.
 
@@ -10,11 +10,11 @@ The default port is 3389; the default bind address is loopback. Credentials are
 independent of the Web UI account. Connections use TLS with a persistent,
 self-signed certificate. Set a password before starting the service.
 
-Clients must support the RDP graphics pipeline with AVC420/H.264. Other video
-codecs are rejected. Audio requires AAC-LC and the Windows 8 or newer RDP audio
-channel; unsupported audio clients remain silent. No audio input is required for
-video or keyboard/mouse control. Clipboard, drives, printer redirection and
-microphone input are not provided.
+Clients must support the RDP graphics pipeline with AVC420/H.264. Select H.264
+in the device video settings before connecting. Audio playback requires RDP
+audio redirection and an active input. In Windows Remote Desktop, choose
+**Local Resources → Remote audio → Settings → Play on this computer**.
+Clipboard, drive, printer and microphone redirection are unavailable.
 
 FreeRDP client example (the password is prompted):
 
@@ -27,8 +27,8 @@ Windows Remote Desktop can connect with its default security settings. Explicit
 TLS clients can also authenticate through RDP Client Info.
 
 Audio requires the PCM output documented in
-`onekvm-core/docs/protocol-audio-v1.md`. The extension encodes that PCM to
-AAC-LC using FFmpeg’s native encoder. Select H.264 in the device video settings before connecting.
+`onekvm-core/docs/protocol-audio-v1.md`. The extension sends 48 kHz, signed
+16-bit stereo PCM at approximately 1.54 Mbit/s before protocol overhead.
 
 ## Build
 

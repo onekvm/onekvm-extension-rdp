@@ -4,15 +4,15 @@
   "i18n": {
     "default": {
       "name": "RDP",
-      "description": "Connect with an RDP client using H.264 video, AAC audio, and keyboard and mouse control."
+      "description": "Connect with an RDP client using H.264 video, PCM audio, and keyboard and mouse control."
     },
     "zh": {
       "name": "RDP",
-      "description": "使用 RDP 客户端接收 H.264 视频、AAC 音频并控制键鼠。"
+      "description": "使用 RDP 客户端接收 H.264 视频、PCM 音频并控制键鼠。"
     },
     "zh-TW": {
       "name": "RDP",
-      "description": "使用 RDP 用戶端接收 H.264 視訊、AAC 音訊並控制鍵鼠。"
+      "description": "使用 RDP 用戶端接收 H.264 視訊、PCM 音訊並控制鍵鼠。"
     }
   },
   "version": "@VERSION@",
@@ -143,11 +143,11 @@
       },
       "audio_enabled": {
         "type": "boolean",
-        "title": "AAC audio",
+        "title": "Audio playback",
         "i18n": {
-          "default": "AAC audio",
-          "zh": "AAC 音频",
-          "zh-TW": "AAC 音訊"
+          "default": "Audio playback",
+          "zh": "音频播放",
+          "zh-TW": "音訊播放"
         },
         "default": true
       }

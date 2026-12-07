@@ -1,5 +1,4 @@
 #include "server.hpp"
-#include "aac_encoder.hpp"
 #include "auth.hpp"
 #include "admin_hid.hpp"
 #include "input.hpp"
@@ -46,11 +45,19 @@
 namespace onekvm::rdp {
 namespace {
 constexpr std::size_t kMaxVideoBytes = 8U << 20;
+constexpr unsigned kAudioRate = 48000;
+constexpr unsigned kAudioSampleBytes = 2;
+constexpr unsigned kAudioFrameBytes = 2 * kAudioSampleBytes;
+constexpr unsigned kMaxAudioPacketFrames = kAudioRate * 120 / 1000;
 struct Frame {
   std::vector<BYTE> bytes;
   std::uint16_t width = 0, height = 0;
   bool keyframe = false;
   UINT32 timestamp = 0;
+};
+struct AudioPacket {
+  std::vector<BYTE> bytes;
+  std::uint64_t pts_usec;
 };
 struct Session;
 struct Context { rdpContext base; Session *session; };
@@ -84,10 +91,9 @@ struct Session {
   std::mutex mutex;
   std::deque<Frame> frames;
   std::deque<AudioPacket> audio;
-  AacEncoder audio_encoder;
   std::size_t queued_bytes = 0;
-  AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
-  AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
+  AUDIO_FORMAT pcm{WAVE_FORMAT_PCM, 2, kAudioRate, kAudioRate * kAudioFrameBytes,
+                   kAudioFrameBytes, 16, 0, nullptr};
   std::optional<std::chrono::steady_clock::time_point> graphics_started;
   const bool diagnostics = std::getenv("ONEKVM_RDP_DIAGNOSTICS") != nullptr;
   const bool legacy_input = std::getenv("ONEKVM_RDP_LEGACY_INPUT") != nullptr;
@@ -204,19 +210,28 @@ struct Session {
   }
   void Audio(NalPacket packet) {
     if (!audio_ready) return;
-    std::vector<AudioPacket> encoded;
-    if (packet.width != 48000 ||
-        !audio_encoder.Encode({packet.data, packet.size}, packet.height, packet.pts_usec, encoded)) {
-      audio_ready = false;
-      std::cerr << "RDP AAC encoding failed; audio unavailable\n";
-      return;
+    const auto channels = packet.height;
+    if (packet.width != kAudioRate || (channels != 1 && channels != 2)) return;
+    const auto input_frame_bytes = channels * kAudioSampleBytes;
+    const auto samples = packet.size / input_frame_bytes;
+    if (!samples || samples > kMaxAudioPacketFrames || packet.size % input_frame_bytes) return;
+
+    AudioPacket pcm_packet{{}, packet.pts_usec};
+    if (channels == 2) {
+      pcm_packet.bytes.assign(packet.data, packet.data + packet.size);
+    } else {
+      // Keep the negotiated stereo format when Core captures mono.
+      pcm_packet.bytes.resize(samples * kAudioFrameBytes);
+      for (std::size_t i = 0; i < samples; ++i) {
+        const auto *sample = packet.data + i * kAudioSampleBytes;
+        auto *frame = pcm_packet.bytes.data() + i * kAudioFrameBytes;
+        std::memcpy(frame, sample, kAudioSampleBytes);
+        std::memcpy(frame + kAudioSampleBytes, sample, kAudioSampleBytes);
+      }
     }
-    if (encoded.empty()) return;
     std::lock_guard lock(mutex);
-    for (auto &frame : encoded) {
-      if (audio.size() >= 10) audio.pop_front();
-      audio.push_back(std::move(frame));
-    }
+    if (audio.size() >= 10) audio.pop_front();
+    audio.push_back(std::move(pcm_packet));
     SetEvent(wake);
   }
   bool SetupSurface(std::uint16_t w, std::uint16_t h) {
@@ -287,11 +302,10 @@ struct Session {
       frame_window.Sent(frame_id);
     }
     if (sound && audio_ready) {
-      for (auto &packet : samples) {
-        const auto now=packet.pts_usec/1000;
-        if (sound->SendSamples2(sound,sound->selected_client_format,packet.bytes.data(),
-                                packet.bytes.size(),static_cast<UINT16>(now),
-                                static_cast<UINT32>(now))) return false;
+      for (const auto &packet : samples) {
+        const auto timestamp = static_cast<UINT16>(packet.pts_usec / 1000);
+        if (sound->SendSamples(sound, packet.bytes.data(),
+                               packet.bytes.size() / kAudioFrameBytes, timestamp)) return false;
       }
     }
     return true;
@@ -361,17 +375,15 @@ UINT Ack(RdpgfxServerContext *gfx,const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack) {
 }
 void SoundReady(RdpsndServerContext *sound) {
   auto &s=*static_cast<Session *>(sound->data);
-  if (sound->clientVersion<8) return;
-  for (UINT16 i=0;i<sound->num_client_formats;++i) {
-    if (audio_format_compatible(&s.aac,&sound->client_formats[i])) {
-      // SendSamples2 sends the extension's AAC access units directly.
-      sound->selected_client_format=i;
-      s.audio_ready=true;
-      if (s.audio_ready) std::cerr << "RDP AAC audio negotiated\n";
+  for (UINT16 i = 0; i < sound->num_client_formats; ++i) {
+    if (audio_format_compatible(&s.pcm, &sound->client_formats[i]) &&
+        sound->SelectFormat(sound, i) == CHANNEL_RC_OK) {
+      s.audio_ready = true;
+      std::cerr << "RDP PCM audio negotiated\n";
       return;
     }
   }
-  std::cerr << "RDP client has no compatible AAC audio format; audio unavailable\n";
+  std::cerr << "RDP client has no compatible PCM audio format; audio unavailable\n";
 }
 BOOL Key(rdpInput *input,UINT16 flags,UINT8 code) {
   auto &s=Get(input->context);
@@ -477,7 +489,7 @@ BOOL PostConnect(freerdp_peer *peer) {
     // FreeRDP owns and frees the advertised format array.
     s.sound->server_formats=static_cast<AUDIO_FORMAT *>(std::calloc(1,sizeof(AUDIO_FORMAT)));
     if (!s.sound->server_formats) return FALSE;
-    s.sound->server_formats[0]=s.aac;s.sound->num_server_formats=1;
+    s.sound->server_formats[0]=s.pcm;s.sound->num_server_formats=1;
     s.sound->latency=40;s.sound->Activated=SoundReady;
     // FreeRDP owns the audio worker and joins it before releasing the channel.
     if (s.sound->Initialize(s.sound,TRUE)!=CHANNEL_RC_OK) return FALSE;
