@@ -2,8 +2,8 @@
 
 RDP server extension using FreeRDP 3.24.2. A client can view OneKVM's H.264 video
 and control the attached computer with its keyboard and mouse. AAC audio is
-forwarded from Core when the selected audio input is available. One client may
-connect at a time.
+available when the selected audio input is active. One client may connect at
+a time.
 
 Set the RDP username and password, select a bind address, then enable the plugin.
 The default port is 3389; the default bind address is loopback. Credentials are
@@ -26,10 +26,9 @@ The server supports NLA/CredSSP with the configured RDP username and password.
 Windows Remote Desktop can connect with its default security settings. Explicit
 TLS clients can also authenticate through RDP Client Info.
 
-Core must include the PCM/AAC/Opus extension media interface documented in
-`onekvm-core/docs/protocol-audio-v1.md`. H.264 is taken from the active OneKVM
-encoder; select H.264 in device video settings before connecting. The plugin
-does not start a second hardware capture pipeline or transcode video/audio.
+Audio requires the PCM output documented in
+`onekvm-core/docs/protocol-audio-v1.md`. The extension encodes that PCM to
+AAC-LC using FFmpeg’s native encoder. Select H.264 in the device video settings before connecting.
 
 ## Build
 

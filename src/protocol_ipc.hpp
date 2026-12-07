@@ -11,7 +11,7 @@
 
 namespace onekvm::rdp {
 
-enum class Codec : std::uint8_t { kH264 = 1, kH265 = 2, kMJPEG = 3, kOpus = 4, kAAC = 5, kPCM = 6 };
+enum class Codec : std::uint8_t { kH264 = 1, kH265 = 2, kMJPEG = 3, kOpus = 4, kPCM = 6 };
 
 struct Identity {
   std::string extension_id;

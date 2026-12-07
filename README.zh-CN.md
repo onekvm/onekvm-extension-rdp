@@ -20,5 +20,5 @@ xfreerdp3 /v:设备地址:3389 /u:onekvm /sec:tls /gfx:AVC420 /cert:tofu
 服务支持 NLA/CredSSP，可用 Windows 自带远程桌面的默认安全设置连接。
 登录时使用插件中设置的 RDP 用户名和密码。
 
-Core 需包含 `onekvm-core/docs/protocol-audio-v1.md` 所述的 PCM/AAC/Opus
-媒体接口。构建和许可说明见 [README.md](README.md)。
+音频需要 Core 提供 `onekvm-core/docs/protocol-audio-v1.md` 所述的 PCM 输出，
+由扩展使用 FFmpeg 的原生编码器输出 AAC-LC。构建和许可说明见 [README.md](README.md)。

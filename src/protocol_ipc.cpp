@@ -109,7 +109,7 @@ struct RingLease {
   }
 };
 
-bool IsCodec(std::uint8_t value) { return value >= 1 && value <= 6; }
+bool IsCodec(std::uint8_t value) { return (value >= 1 && value <= 4) || value == 6; }
 
 bool WriteAll(int fd, std::string_view data, std::string &error) {
   while (!data.empty()) {
@@ -217,7 +217,7 @@ std::string SubscriptionJSON(const Identity &identity, std::string_view video,
     }
   }
   if (video == "encoded" && audio_enabled)
-    request += ",\"audio\":\"aac\"";
+    request += ",\"audio\":\"pcm\"";
   if (shared_ring)
     request += ",\"transport\":\"shm-ring-v1\"";
   if (!track_session)
@@ -402,7 +402,7 @@ Frame TakeNextFrame(const std::shared_ptr<RingMapping> &ring) {
     const auto width = ReadLE16(header + 28);
     const auto height = ReadLE16(header + 30);
     const auto codec = static_cast<Codec>(header[32]);
-    const bool audio = codec == Codec::kOpus || codec == Codec::kAAC || codec == Codec::kPCM;
+    const bool audio = codec == Codec::kOpus || codec == Codec::kPCM;
     if (payload_size == 0 || payload_size > ring->slot_capacity ||
         !IsCodec(header[32]) || (!audio && (width == 0 || height == 0))) {
       __atomic_store_n(selected_state, kRingStateFree, __ATOMIC_RELEASE);
@@ -579,8 +579,6 @@ const char *CodecName(Codec codec) {
     return "mjpeg";
   case Codec::kOpus:
     return "opus";
-  case Codec::kAAC:
-    return "aac";
   case Codec::kPCM:
     return "pcm";
   }
@@ -711,18 +709,10 @@ void MediaSubscription::Run() {
       } else if (!ReadFrame(fd, frame, error)) {
         break;
       }
-      if (frame.codec == Codec::kAAC) {
-        if (frame.width != 48000 || frame.height != 2) {
-          fatal_callback_("AAC input must be 48 kHz stereo");
-          stopping_.store(true);
-          break;
-        }
+      if (frame.codec == Codec::kPCM) {
         if (audio_callback_) {
-          auto copy = std::make_shared<std::vector<std::uint8_t>>(
-              frame.data, frame.data + frame.size);
-          audio_callback_({copy, copy->data(), copy->size(), frame.duration_us,
+          audio_callback_({frame.owner, frame.data, frame.size, frame.duration_us,
                            true, false, frame.width, frame.height, frame.pts_usec});
-          notify_callback_();
         }
         continue;
       }

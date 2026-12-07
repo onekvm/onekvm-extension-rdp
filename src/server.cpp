@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "aac_encoder.hpp"
 #include "auth.hpp"
 #include "admin_hid.hpp"
 #include "input.hpp"
@@ -51,7 +52,6 @@ struct Frame {
   bool keyframe = false;
   UINT32 timestamp = 0;
 };
-struct AudioPacket { std::vector<BYTE> bytes; std::uint64_t pts_usec; };
 struct Session;
 struct Context { rdpContext base; Session *session; };
 Session &Get(rdpContext *c) { return *reinterpret_cast<Context *>(c)->session; }
@@ -84,6 +84,7 @@ struct Session {
   std::mutex mutex;
   std::deque<Frame> frames;
   std::deque<AudioPacket> audio;
+  AacEncoder audio_encoder;
   std::size_t queued_bytes = 0;
   AUDIO_FORMAT pcm{WAVE_FORMAT_PCM,2,48000,192000,4,16,0,nullptr};
   AUDIO_FORMAT aac{WAVE_FORMAT_AAC_MS,2,48000,16000,4,16,0,nullptr};
@@ -202,9 +203,20 @@ struct Session {
     if (request && media) media->RequestKeyFrame();
   }
   void Audio(NalPacket packet) {
+    if (!audio_ready) return;
+    std::vector<AudioPacket> encoded;
+    if (packet.width != 48000 ||
+        !audio_encoder.Encode({packet.data, packet.size}, packet.height, packet.pts_usec, encoded)) {
+      audio_ready = false;
+      std::cerr << "RDP AAC encoding failed; audio unavailable\n";
+      return;
+    }
+    if (encoded.empty()) return;
     std::lock_guard lock(mutex);
-    if (audio.size() >= 10) audio.pop_front();
-    audio.push_back({std::vector<BYTE>(packet.data,packet.data+packet.size),packet.pts_usec});
+    for (auto &frame : encoded) {
+      if (audio.size() >= 10) audio.pop_front();
+      audio.push_back(std::move(frame));
+    }
     SetEvent(wake);
   }
   bool SetupSurface(std::uint16_t w, std::uint16_t h) {
@@ -352,7 +364,7 @@ void SoundReady(RdpsndServerContext *sound) {
   if (sound->clientVersion<8) return;
   for (UINT16 i=0;i<sound->num_client_formats;++i) {
     if (audio_format_compatible(&s.aac,&sound->client_formats[i])) {
-      // SendSamples2 forwards already encoded AAC, so no DSP conversion is needed.
+      // SendSamples2 sends the extension's AAC access units directly.
       sound->selected_client_format=i;
       s.audio_ready=true;
       if (s.audio_ready) std::cerr << "RDP AAC audio negotiated\n";
