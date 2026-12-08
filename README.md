@@ -16,11 +16,11 @@ audio redirection and an active input. In Windows Remote Desktop, choose
 **Local Resources → Remote audio → Settings → Play on this computer**.
 Clipboard, drive, printer and microphone redirection are unavailable.
 
-To share a client camera, enable the device's **USB camera** and the RDP
+Camera redirection requires a Core build with RDP camera support. To share a
+client camera, enable the device's **USB camera** and the RDP
 extension's **Camera redirection**. Before connecting with Windows Remote
 Desktop, open **Local Resources → More → Video capture devices** and select
-the camera to share. The
-controlled computer can open **OneKVM Camera**. The client must offer H.264 at
+the camera to share. The controlled computer can open **OneKVM Camera**. The client must offer H.264 at
 the resolution requested by the USB camera application. Close any web camera
 share before using RDP camera redirection.
 
