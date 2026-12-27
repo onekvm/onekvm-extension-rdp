@@ -47,10 +47,8 @@ ONEKVM_DEBUG_WORKTREES=onekvm-extension-rdp,onekvm-core \
   make ONEKVM_MACHINE=onekvm-nanokvm build package onekvm-extension-rdp onekvm-core
 ```
 
-The separate `onekvm-freerdp` package contains the server libraries; it excludes
-desktop clients and codecs used for software video transcoding. Install the
-extension and its runtime dependencies, then activate it with the normal
-extension management interface. The extension is GPL-3.0-only; FreeRDP is
-Apache-2.0.
+Install the RDP extension through the extension manager. The IPK includes
+the FreeRDP server libraries (Apache-2.0) and uriparser (BSD-3-Clause) under
+`runtime/`, along with their licenses. The extension is GPL-3.0-only.
 
 Protocol lifecycle and timeouts: [session lifecycle](docs/session-lifecycle.md).

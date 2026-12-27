@@ -29,3 +29,14 @@ do_install:append() {
 }
 
 FILES:${PN} += "${datadir}/FreeRDP* ${datadir}/WinPR* ${datadir}/licenses/${BPN}"
+
+# Preserve symbols for the extension recipe's own debug split.
+SYSROOT_PREPROCESS_FUNCS:append:class-target = " onekvm_rdp_stage_freerdp"
+
+onekvm_rdp_stage_freerdp() {
+    private="${SYSROOT_DESTDIR}/sysroot-only/onekvm-rdp"
+    for lib in libfreerdp-server3.so.3 libfreerdp3.so.3 libwinpr3.so.3; do
+        install -Dm0755 "${D}${libdir}/$lib" "$private/$lib"
+    done
+    install -m 0644 "${S}/LICENSE" "$private/FreeRDP-LICENSE"
+}

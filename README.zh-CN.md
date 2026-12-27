@@ -27,4 +27,5 @@ xfreerdp3 /v:设备地址:3389 /u:onekvm /sec:tls /gfx:AVC420 /cert:tofu
 
 音频需要 Core 提供 `onekvm-core/docs/protocol-audio-v1.md` 所述的 PCM 输出，
 扩展发送 48 kHz、16 位双声道 PCM，码率约为 1.54 Mbit/s，另有协议开销。
-构建和许可说明见 [README.md](README.md)。
+通过扩展管理器安装 RDP 即可。IPK 已在 `runtime/` 中包含 FreeRDP 服务端库、
+uriparser 和对应的许可证。构建和许可说明见 [README.md](README.md)。
