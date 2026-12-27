@@ -16,6 +16,21 @@ add_executable(onekvm-protocol-rdp src/main.cpp src/config.cpp src/server.cpp sr
 target_compile_options(onekvm-protocol-rdp PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(onekvm-protocol-rdp PRIVATE PkgConfig::RDP PkgConfig::JSON
   OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+set(ONEKVM_RDP_RUNTIME "" CACHE PATH "Directory containing the private RDP runtime")
+if(ONEKVM_RDP_RUNTIME)
+  set_target_properties(onekvm-protocol-rdp PROPERTIES INSTALL_RPATH "$ORIGIN/../runtime")
+  # OE splits debug symbols from executable files in private directories.
+  install(PROGRAMS
+    "${ONEKVM_RDP_RUNTIME}/libfreerdp-server3.so.3"
+    "${ONEKVM_RDP_RUNTIME}/libfreerdp3.so.3"
+    "${ONEKVM_RDP_RUNTIME}/libwinpr3.so.3"
+    "${ONEKVM_RDP_RUNTIME}/liburiparser.so.1"
+    DESTINATION runtime)
+  install(FILES
+    "${ONEKVM_RDP_RUNTIME}/FreeRDP-LICENSE"
+    "${ONEKVM_RDP_RUNTIME}/uriparser-LICENSE"
+    DESTINATION runtime)
+endif()
 set(VERSION ${ONEKVM_EXTENSION_VERSION})
 set(ARCH ${ONEKVM_EXTENSION_ARCH})
 configure_file(manifest.json.in manifest.json @ONLY)
